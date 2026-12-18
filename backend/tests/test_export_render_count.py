@@ -3,17 +3,22 @@
 Викладач пише «на 4 слайди» й рахує всі слайди файлу, з титулом (Q1). Рендерер доводить колоду
 до цілі сам: ущільнює розділи до 18 pt, зливає зайві, вікторину без слоту кладе в нотатки. Що
 не вмістилося, перевищує ціль із причиною в `stats` — текст не губиться ніколи. Без кількості
-колода байт у байт та сама, що до зміни.
+колода та сама, що до зміни: кожна частина з тим самим змістом.
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import json
 import re
 import zipfile
+from pathlib import Path
+from typing import Any
+from xml.etree import ElementTree
 
 import pytest
+from PIL import Image
 from pptx import Presentation
 from pptx.util import Emu
 
@@ -149,25 +154,101 @@ def _body_sizes(data: bytes) -> dict[int, set[float]]:
 
 
 # ------------------------------------------------------------- без кількості
-# Знімок кроку 0 (до зміни): sha256 частин колоди й підсумок для кожної колоди DECKS.
-_GOLDEN = {
-    "topo": ("fd52e4df69ce1a951d41db9d9e51a3c87bdaa7d280276c76ad5db9fefd084f7d",
-             {"questions": 3, "slides": 4}),
-    "interactive": ("4a11dd33b02102197b9c9ac4858653dec857d2ca29969e01a2b7a59d7efc4dd7",
-                    {"questions": 2, "slides": 4}),
-    "gemma_like": ("8032c6907f88eea9dbdf0ec6391d1009c1cabc2ec0cbc9bf17cba63237e71ce1",
-                   {"questions": 3, "slides": 7}),
-    "stress": ("745572e6dd8990d62a367c219b7cc795dffdeb15a97d9028520c3501477e5977",
-               {"questions": 5, "slides": 18}),
-    "gemma_assert": ("f87deefdfa1a5fd314bf53ebfb55eaeacf3e2182349fc51d4f9174baf7295b4a",
-                     {"questions": 3, "slides": 8}),
-}
+# Знімок кроку 0 (до зміни): зміст кожної частини колоди й підсумок для кожної колоди DECKS.
+# Порівнюється зміст, а не байти, бо байти пишуть бібліотеки, різні на різних ОС: XML — lxml,
+# а її колеса для Linux і macOS несуть libxml2 2.14, для Windows — 2.11; PNG стискає zlib-ng
+# із Pillow. Тому XML — у канонічній формі C14N 2.0 без пробілів між елементами, PNG — режим,
+# розмір і пікселі, решта частин — як є. Колоду без кількості змінено навмисно — перезаписати
+# знімок із backend/: `python -m tests.test_export_render_count`.
+_GOLDEN_PATH = Path(__file__).with_name("export_no_count_golden.json")
+# Час створення й зміни в docProps/core.xml — це datetime.now() рендера, а не зміст колоди.
+_STAMPS = ("{http://purl.org/dc/terms/}created", "{http://purl.org/dc/terms/}modified")
+# Зонд частини у знімку — довжина й короткі (_HASH знаків) хеші кожних _CHUNK байт змісту. За ним
+# повідомлення про падіння показує ділянку навколо першої різниці: на CI колоду не відкрити.
+_CHUNK, _HASH = 128, 6
+
+
+def _content(name: str, data: bytes) -> bytes:
+    """Зміст частини pptx без слідів бібліотеки, що її записала."""
+    if name.endswith((".xml", ".rels")):
+        root = ElementTree.fromstring(data)
+        if name == "docProps/core.xml":
+            for stamp in [e for e in root if e.tag in _STAMPS]:
+                root.remove(stamp)
+        for element in root.iter():
+            if len(element):  # XML-пробіли між елементами — не зміст; текст листків лишається як є
+                if element.text is not None and not element.text.strip(" \t\r\n"):
+                    element.text = None
+                for child in element:
+                    if child.tail is not None and not child.tail.strip(" \t\r\n"):
+                        child.tail = None
+        return ElementTree.canonicalize(ElementTree.tostring(root, encoding="unicode"),
+                                        rewrite_prefixes=True).encode()
+    if name.endswith(".png"):
+        with Image.open(io.BytesIO(data)) as image:
+            return f"{image.mode} {image.size} {sorted(image.info.items())!r}\n".encode() + image.tobytes()
+    return data
+
+
+def _contents(name: str) -> tuple[dict[str, int], dict[str, bytes]]:
+    """Підсумок і зміст кожної частини колоди без кількості."""
+    rendered = _render(DECKS[name], None)
+    with zipfile.ZipFile(io.BytesIO(rendered.data)) as z:
+        return rendered.stats, {n: _content(n, z.read(n)) for n in sorted(z.namelist())}
+
+
+def _probe(name: str, content: bytes) -> str:
+    """Зонд змісту: PNG — режим, розмір і хеш пікселів; решта — довжина й хеші шматків по _CHUNK байт."""
+    if name.endswith(".png"):
+        header, _, pixels = content.partition(b"\n")
+        return f"{header.decode()}, пікселі {hashlib.sha256(pixels).hexdigest()[:12]}"
+    chunks = (content[i:i + _CHUNK] for i in range(0, len(content), _CHUNK))
+    return f"{len(content)} " + "".join(hashlib.sha256(chunk).hexdigest()[:_HASH] for chunk in chunks)
+
+
+def _change(name: str, was: str | None, now: bytes | None) -> str:
+    """Що сталося з частиною, одним рядком: було → стало, а для тексту — ділянка біля першої різниці."""
+    if now is None:
+        return "частини більше немає"
+    if name.endswith(".png"):
+        return f"{was or 'нова'} → {_probe(name, now)}"
+    length, _, old = (was or "— ").partition(" ")
+    new = _probe(name, now).partition(" ")[2]
+    step = range(0, len(new), _HASH)
+    start = next((i for i in step if new[i:i + _HASH] != old[i:i + _HASH]), len(new)) // _HASH * _CHUNK
+    excerpt = now[max(0, start - 36):start + _CHUNK + 36].decode("utf-8", "replace")
+    return f"довжина {length} → {len(now)}, перша різниця в байтах {start}–{start + _CHUNK - 1}: {excerpt!r}"
+
+
+def _differences(was: dict[str, str], now: dict[str, bytes], probes: dict[str, str]) -> list[str]:
+    """Змінені частини: перша з кожної теки з поясненням і скільки ще змінилося в тій теці."""
+    folders: dict[str, list[str]] = {}
+    for n in sorted(was.keys() | now.keys()):
+        if n not in now or was.get(n) != hashlib.sha256(now[n]).hexdigest():
+            folders.setdefault(n.rpartition("/")[0], []).append(n)
+    lines = []
+    for first, *rest in folders.values():
+        more = f" (і ще {len(rest)} у цій теці)" if rest else ""
+        lines.append(f"  {first}{more}: {_change(first, probes.get(was.get(first, '')), now.get(first))}")
+    return lines
+
+
+def _libraries() -> str:
+    from lxml import etree
+    from PIL import __version__ as pillow
+    from PIL import features
+
+    lxml, libxml2 = (".".join(map(str, v[:3])) for v in (etree.LXML_VERSION, etree.LIBXML_VERSION))
+    return f"lxml {lxml}, libxml2 {libxml2}, Pillow {pillow}, zlib {features.version('zlib')}"
 
 
 @pytest.mark.parametrize("name", DECKS)
-def test_без_кількості_колода_байт_у_байт_як_була(name: str) -> None:
-    rendered = _render(DECKS[name], None)
-    assert (_digest(rendered.data), rendered.stats) == _GOLDEN[name]
+def test_без_кількості_колода_як_була(name: str) -> None:
+    golden = json.loads(_GOLDEN_PATH.read_text(encoding="utf-8"))
+    stats, contents = _contents(name)
+    assert stats == golden["decks"][name]["stats"]
+    changed = _differences(golden["decks"][name]["parts"], contents, golden["probes"])
+    assert not changed, f"«{name}»: змінилися частини ({_libraries()}):\n" + "\n".join(changed)
 
 
 # ------------------------------------------------------------- TOPO_USER
@@ -425,3 +506,14 @@ def test_прочитання_лише_слайди_змісту(monkeypatch: py
                                     SlideTarget(n, n, n))
     assert report.counted == counted
     assert _missing(TOPO_USER, rendered.data) == []
+
+
+if __name__ == "__main__":
+    golden: dict[str, dict[str, Any]] = {"decks": {}, "probes": {}}
+    for deck in DECKS:
+        stats, contents = _contents(deck)
+        parts = {n: hashlib.sha256(c).hexdigest() for n, c in contents.items()}
+        golden["decks"][deck] = {"stats": stats, "parts": parts}
+        golden["probes"].update({parts[n]: _probe(n, c) for n, c in contents.items()})
+    _GOLDEN_PATH.write_text(json.dumps(golden, ensure_ascii=False, indent=1, sort_keys=True) + "\n",
+                            encoding="utf-8", newline="\n")
