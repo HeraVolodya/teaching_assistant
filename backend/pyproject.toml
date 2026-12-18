@@ -57,6 +57,8 @@ dependencies = [
     # Старі таблиці .xls (BIFF) у базу знань — без Excel на машині. BSD, чистий
     # Python; імпортується ЛІНИВО, лише коли викладач завантажив .xls.
     "xlrd>=2.0.1",
+    # Значки слайдів (app/export/icons.py) тонуються Pillow — HPND, імпорт ЛІНИВИЙ.
+    "pillow>=11.0",
 ]
 
 [project.optional-dependencies]

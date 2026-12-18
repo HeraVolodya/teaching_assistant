@@ -367,8 +367,11 @@ SMOKE_ENDPOINTS = (
 SELF_CHECK_CODE = (
     # docx/pptx/openpyxl — явно: app/export імпортує їх ліниво, тож без цього
     # відсутня бібліотека вилізла б лише на першому «зроби презентацію».
-    # xlrd — те саме для першої завантаженої таблиці .xls.
-    "import sys, uvicorn, app.main, docx, pptx, openpyxl, xlrd; from app import config; "
+    # xlrd — те саме для першої завантаженої таблиці .xls. PIL і самоперевірка
+    # значків — те саме для оформлення слайдів: каталог, маски й таблиця ширин
+    # шрифту мусять доїхати в рантайм разом із пакетом.
+    "import sys, uvicorn, app.main, docx, pptx, openpyxl, xlrd, PIL; from app import config; "
+    "from app.export import icons; assert icons.self_check() > 50; "
     f"expected = {SMOKE_ENDPOINTS!r}; "
     "paths = app.main.app.openapi()['paths']; "
     "missing = [p for p in expected if p not in paths]; "

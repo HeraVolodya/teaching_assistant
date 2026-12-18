@@ -12,11 +12,16 @@
 
 from __future__ import annotations
 
+import fnmatch
 import inspect
+import json
 import re
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
 from helpers_packaging import REPO_ROOT, TAURI_DIR, read, script
 
 runtime = script("build_runtime")
@@ -80,6 +85,16 @@ def test_бібліотеки_файлів_оголошено_і_перевір�
     assert "/api/messages/{message_id}/file" in runtime.SMOKE_ENDPOINTS
 
 
+def test_pillow_оголошено_і_значки_перевіряє_збірка() -> None:
+    """Значки слайдів тонує Pillow, а в .venv розробника він був лише транзитивно
+    (група `worker`). Самоперевірка рантайму імпортує PIL і проганяє
+    `icons.self_check()` — каталог, маски й таблицю ширин шрифту, які мусять
+    доїхати разом із пакетом."""
+    assert "pillow" in _declared(PYPROJECT["project"]["dependencies"])
+    assert re.search(r"\bPIL\b", runtime.SELF_CHECK_CODE)
+    assert "icons.self_check()" in runtime.SELF_CHECK_CODE
+
+
 def test_self_check_імпортує_весь_застосунок() -> None:
     """Гейт, якого бракувало: відсутня залежність роутера мусить валити ЗБІРКУ.
 
@@ -129,6 +144,45 @@ def test_плейсхолдер_моделей_створюється(tmp_path: 
     readme = tmp_path / "models" / "README.txt"
     assert readme.exists()
     assert "manifest.json" in readme.read_text(encoding="utf-8")
+
+
+# ------------------------------------------------------- оформлення слайдів
+ASSET_DIR = BACKEND_DIR / "app" / "export" / "assets"
+ASSET_FILES = sorted(p for p in ASSET_DIR.rglob("*") if p.is_file())
+
+
+def test_файли_оформлення_не_ігноруються_git() -> None:
+    """hatchling будує колесо без того, що ігнорує git: ігнорований значок не доїхав би.
+
+    `--no-index`: hatchling дивиться на правила .gitignore, а не на те, що файл
+    уже в індексі, — тож і перевірка не зважає на індекс."""
+    if shutil.which("git") is None:
+        pytest.skip("git недоступний")
+    names = [p.relative_to(REPO_ROOT).as_posix() for p in ASSET_FILES]
+    assert len(names) > 50
+    done = subprocess.run(["git", "check-ignore", "--no-index", "--", *names], cwd=REPO_ROOT,
+                          capture_output=True, text=True, check=False)
+    if done.returncode == 128:
+        pytest.skip(f"git check-ignore: {done.stderr.strip()}")
+    assert done.returncode == 1, f"git ігнорує: {done.stdout.split()}"
+
+
+def test_колесо_не_виключає_assets() -> None:
+    hatch = PYPROJECT.get("tool", {}).get("hatch", {}).get("build", {})
+    patterns = [*hatch.get("exclude", []), *hatch.get("targets", {}).get("wheel", {}).get("exclude", [])]
+    paths = [p.relative_to(BACKEND_DIR).as_posix() for p in ASSET_FILES]
+    for pattern in patterns:
+        assert "assets" not in pattern, pattern
+        assert not [p for p in paths if fnmatch.fnmatch(p, pattern.strip("/"))], pattern
+
+
+def test_походження_ресурсів_збігається_зі_скриптом_збірки() -> None:
+    """Версії й хеші в icons.json і calibri-metrics.json — ті, що закріплено в скрипті."""
+    build = script("build_export_assets")
+    pairs = [("icons/icons.json", build.TABLER), ("fonts/calibri-metrics.json", build.CARLITO)]
+    for name, pinned in pairs:
+        source = json.loads(read(ASSET_DIR / name))["source"]
+        assert pinned.items() <= source.items(), name
 
 
 # ---------------------------------------------------------------- прибирання
