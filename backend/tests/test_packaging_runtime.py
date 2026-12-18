@@ -12,12 +12,14 @@
 
 from __future__ import annotations
 
+import ast
 import fnmatch
 import inspect
 import json
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 from pathlib import Path
 
@@ -116,6 +118,21 @@ def test_self_check_імпортує_весь_застосунок() -> None:
     assert inspect.getsource(runtime.self_check).count("SELF_CHECK_CODE") == 1
 
 
+def test_self_check_збірки_з_воркером_запускає_рисунки(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Збірка з воркером запускає порожнє завдання `figure_extract`: дитина, що падає на імпорті
+    pypdfium2 чи власного модуля, зупиняє збірку. Без воркера pypdfium2 немає — і рядка немає."""
+    pytest.importorskip("pypdfium2")
+    calls: list[str] = []
+    monkeypatch.setattr(runtime, "python_executable", lambda _: Path("python"))
+    monkeypatch.setattr(runtime, "run", lambda command, **_: calls.append(command[-1]))
+    runtime.self_check(Path("rt"), extras=["worker"])
+    runtime.self_check(Path("rt"), extras=[])
+    assert calls == [runtime.SELF_CHECK_CODE + runtime.FIGURES_CHECK_CODE, runtime.SELF_CHECK_CODE]
+    assert "figure_extract.run(" in runtime.FIGURES_CHECK_CODE
+    assert "self_check(out_dir, extras=extras)" in inspect.getsource(runtime.main)
+    exec(runtime.FIGURES_CHECK_CODE.removeprefix("; "), {})    # той самий рядок працює
+
+
 def test_self_check_звіряє_контракт_димового_тесту() -> None:
     """Перейменований маршрут мусить валити ЗБІРКУ, а не димовий тест.
 
@@ -183,6 +200,70 @@ def test_походження_ресурсів_збігається_зі_скр�
     for name, pinned in pairs:
         source = json.loads(read(ASSET_DIR / name))["source"]
         assert pinned.items() <= source.items(), name
+
+
+# ------------------------------------------------------------- рисунки слайдів
+EXPORT_DIR = BACKEND_DIR / "app" / "export"
+HEAVY = {"pptx", "PIL", "pypdfium2"}
+
+
+def _imports(path: Path, *, eager: bool) -> set[str]:
+    """Імпортовані модулі файлу. `eager` — лише ті, що виконуються під час імпорту модуля:
+    без тіл функцій і без `if __name__ == "__main__"`."""
+    names: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if eager and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+                continue
+            if eager and isinstance(child, ast.If) and "__main__" in ast.unparse(child.test):
+                continue
+            if isinstance(child, ast.Import):
+                names.update(alias.name for alias in child.names)
+            elif isinstance(child, ast.ImportFrom) and child.module and not child.level:
+                names.add(child.module)
+            visit(child)
+
+    visit(ast.parse(read(path)))
+    return names
+
+
+def _roots(names: set[str]) -> set[str]:
+    return {name.split(".")[0] for name in names}
+
+
+def test_api_ніколи_не_імпортує_pdfium() -> None:
+    """pdfium валить процес сегфолтом на зламаному PDF: рисунки дістає лише дочірній процес (A-8)."""
+    assert not _roots(_imports(EXPORT_DIR / "figures.py", eager=False)) & {"pypdfium2", "PIL"}
+    extract = EXPORT_DIR / "figure_extract.py"
+    assert not _roots(_imports(extract, eager=True)) & HEAVY
+    assert {"pypdfium2", "PIL"} <= _roots(_imports(extract, eager=False))
+    importers = [p.name for p in EXPORT_DIR.glob("*.py") if "pypdfium2" in _roots(_imports(p, eager=False))]
+    assert importers == ["figure_extract.py"]
+    # Сам модуль запускається лише як `python -m`, ніхто в застосунку його не імпортує.
+    app_dir = BACKEND_DIR / "app"
+    assert not [p for p in app_dir.rglob("*.py") if "app.export.figure_extract" in _imports(p, eager=False)]
+
+
+# Дочірній процес рисунків працює без `net_guard` (гард ставить лише API), тож обіцянку
+# «матеріал не залишає комп'ютер» для нього тримає тільки код (A-8, крок 6).
+_NETWORK = {"aiohttp", "ftplib", "http", "httpx", "requests", "smtplib", "socket", "ssl", "urllib",
+            "urllib3", "websocket", "websockets"}
+
+
+def test_дочірній_процес_рисунків_без_мережі() -> None:
+    """Жодного мережевого модуля й жодного модуля застосунку (їхніх імпортів тест не бачив би):
+    лише stdlib, pypdfium2, Pillow і blake3."""
+    imported = _imports(EXPORT_DIR / "figure_extract.py", eager=False)
+    assert not _roots(imported) & _NETWORK, imported
+    assert _roots(imported) <= set(sys.stdlib_module_names) | {"pypdfium2", "PIL", "blake3"}, imported
+
+
+@pytest.mark.parametrize("name", ["theme", "fit", "layout", "icons", "audit", "figures"])
+def test_модулі_оформлення_без_важких_імпортів_на_рівні_модуля(name: str) -> None:
+    eager = _imports(EXPORT_DIR / f"{name}.py", eager=True)
+    assert not _roots(eager) & HEAVY, eager
+    assert not [m for m in eager if m.startswith("app.ingestion")], eager
 
 
 # ---------------------------------------------------------------- прибирання

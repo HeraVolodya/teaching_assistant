@@ -178,9 +178,24 @@ def fit_size(paragraphs: Sequence[Paragraph], scale: Sequence[int], frame_width_
     return None
 
 
-def balanced_chunks(weights: Sequence[float], capacity: float, max_items: int) -> list[list[int]]:
+def balanced_chunks(weights: Sequence[float], capacity: float, max_items: int, *,
+                    first: float | None = None, lead: Sequence[float] | None = None,
+                    counts: Sequence[int] | None = None) -> list[list[int]]:
     """Поділити пункти (за порядком) на найменше число частин: у кожній ≤ `max_items`
     пунктів і сума ваг ≤ `capacity`; частини якомога рівніші (14 по 6 → 5/5/4).
+
+    Для цього числа частин є два поділи: порівну пунктів і порівну ваги. З тих, що
+    вміщуються, береться той, де найлегша частина важча: рівна кількість пунктів може
+    лишити легкий хвіст (0.90 / 0.15), рівна вага — ні (0.60 / 0.45). Нічия — за рівною
+    кількістю (R3-10).
+
+    `first` — місткість першої частини, якщо вона інша (слайд під власним заголовком
+    розділу, без «(продовження)», AQ-1); вага частин порівнюється в частках їхньої місткості.
+    `lead[i]` — вага, що додається частині, яка починається з пункту i (не першої):
+    повторена на продовженні голова запису (AL-C-8); у `max_items` вона рахується абзацом
+    (AL-C-13).
+    `counts[i]` — скільки абзаців пункту i рахується в `max_items` (за замовчуванням 1): пункт
+    може бути групою абзаців, що не розділяються (підзаголовок із першим пунктом, MQ-D7).
 
     Пункт, важчий за `capacity`, іде окремою частиною — що з ним робити далі,
     вирішує рендерер (розбити на речення або повідомити про переповнення).
@@ -189,18 +204,65 @@ def balanced_chunks(weights: Sequence[float], capacity: float, max_items: int) -
     if n == 0:
         return []
     max_items = max(1, max_items)
+    shape = _Shape(weights, capacity, first, lead, counts, max_items)
     for parts in range(max(1, -(-n // max_items)), n + 1):
         by_count = _count_balanced(n, parts)
-        if all(_fits(weights, chunk, capacity) for chunk in by_count):
-            return by_count
-        by_weight = _weight_balanced(weights, parts, max_items)
-        if by_weight is not None and all(_fits(weights, chunk, capacity) for chunk in by_weight):
-            return by_weight
+        by_weight = _weight_balanced(shape, parts, max_items)
+        fitting = [chunks for chunks in (by_count, by_weight)
+                   if chunks is not None and all(shape.fits(k, chunk) for k, chunk in enumerate(chunks))]
+        if not fitting:
+            continue
+        if len(fitting) == 2 and shape.lightest(by_weight) > shape.lightest(by_count) + _EPS:
+            return fitting[1]
+        return fitting[0]
     return [[i] for i in range(n)]
 
 
-def _fits(weights: Sequence[float], chunk: list[int], capacity: float) -> bool:
-    return len(chunk) == 1 or sum(weights[i] for i in chunk) <= capacity + _EPS
+class _Shape:
+    """Ваги пунктів і місткість кожної частини: перша може мати свою (`first`), частина з
+    індексом > 0 несе ще вагу `lead` свого першого пункту й абзац повтору в `max_items`."""
+
+    def __init__(self, weights: Sequence[float], capacity: float, first: float | None,
+                 lead: Sequence[float] | None, counts: Sequence[int] | None = None,
+                 max_items: int | None = None) -> None:
+        self.prefix = [0.0]
+        for w in weights:
+            self.prefix.append(self.prefix[-1] + w)
+        self.counted = [0]
+        for c in counts if counts is not None else [1] * len(weights):
+            self.counted.append(self.counted[-1] + c)
+        self.max_items = max_items
+        self.capacity = capacity
+        self.first = capacity if first is None else first
+        # Перша частина — у частках власної місткості, зведених до `capacity`; за `first=None` множник 1.
+        self.scale = 1 if first is None else capacity / first
+        self.lead = lead
+
+    def load(self, k: int, start: int, end: int) -> float:
+        """Вага частини k з пунктів [start, end) у одиницях `capacity`."""
+        weight = self.prefix[end] - self.prefix[start]
+        if k and self.lead is not None:
+            weight += self.lead[start]
+        return weight * self.scale if k == 0 else weight
+
+    def count(self, k: int, start: int, end: int) -> int:
+        """Абзаци частини k з пунктів [start, end) разом із повтором голови (AL-C-13)."""
+        repeat = 1 if k and self.lead is not None and self.lead[start] > 0 else 0
+        return self.counted[end] - self.counted[start] + repeat
+
+    def allowed(self, k: int, start: int, end: int) -> bool:
+        """Чи не більше абзаців, ніж `max_items`; один пункт — завжди."""
+        return end - start == 1 or self.max_items is None or self.count(k, start, end) <= self.max_items
+
+    def fits(self, k: int, chunk: list[int]) -> bool:
+        start, end = chunk[0], chunk[-1] + 1
+        return len(chunk) == 1 or (self.allowed(k, start, end)
+                                   and self.load(k, start, end) <= self.capacity + _EPS)
+
+    def lightest(self, chunks: list[list[int]] | None) -> float:
+        if not chunks:
+            return 0
+        return min(self.load(k, chunk[0], chunk[-1] + 1) for k, chunk in enumerate(chunks))
 
 
 def _count_balanced(n: int, parts: int) -> list[list[int]]:
@@ -214,12 +276,9 @@ def _count_balanced(n: int, parts: int) -> list[list[int]]:
     return out
 
 
-def _weight_balanced(weights: Sequence[float], parts: int, max_items: int) -> list[list[int]] | None:
+def _weight_balanced(shape: _Shape, parts: int, max_items: int) -> list[list[int]] | None:
     """Поділ на `parts` суцільних частин із найменшою найважчою частиною (динамічне програмування)."""
-    n = len(weights)
-    prefix = [0.0]
-    for w in weights:
-        prefix.append(prefix[-1] + w)
+    n = len(shape.prefix) - 1
     inf = float("inf")
     # best[k][i] — найменша найважча частина для перших i пунктів у k частинах.
     best = [[inf] * (n + 1) for _ in range(parts + 1)]
@@ -228,9 +287,9 @@ def _weight_balanced(weights: Sequence[float], parts: int, max_items: int) -> li
     for k in range(1, parts + 1):
         for i in range(1, n + 1):
             for j in range(max(k - 1, i - max_items), i):
-                if best[k - 1][j] == inf:
+                if best[k - 1][j] == inf or not shape.allowed(k - 1, j, i):
                     continue
-                value = max(best[k - 1][j], prefix[i] - prefix[j])
+                value = max(best[k - 1][j], shape.load(k - 1, j, i))
                 if value < best[k][i] - _EPS:
                     best[k][i], cut[k][i] = value, j
     if best[parts][n] == inf:

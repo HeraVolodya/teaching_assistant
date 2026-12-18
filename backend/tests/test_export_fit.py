@@ -69,10 +69,10 @@ def test_висота_рамки_дорівнює_формулі_з_відсту
     """AL-P-2: та сама модель, що в рендерері — рівень 1 на щабель нижче, spcAft без останнього."""
     paragraphs = [("Перший пункт", 0), ("підпункт", 1), ("Другий пункт", 0),
                   ("ще підпункт", 1), ("Третій", 0), ("Четвертий", 0)]
-    width, size, after = 6.0, 18, GEO.space_after_body
+    width, size, after = 6.0, 21, GEO.space_after_body
     expected = 2 * GEO.inset_y - after / 72
     for text, level in paragraphs:
-        own = size if level == 0 else 16
+        own = size if level == 0 else 20
         usable = (width - 2 * GEO.inset_x - GEO.mar_l[level]) * GEO.width_factor
         lines = len(fit.wrap(text, own, usable))
         expected += lines * GEO.line_factor * own / 72 + after / 72
@@ -132,3 +132,38 @@ def test_рівні_частини_за_вагою_коли_рівні_за_кі
     chunks = fit.balanced_chunks(weights, 6.0, 6)
     assert all(sum(weights[i] for i in c) <= 6.0 for c in chunks)
     assert len(chunks) == 2
+
+
+def test_легкий_хвіст_поступається_рівній_вазі() -> None:
+    """R3-10: частин стільки ж (дві), але найлегша з них важча — 0.60 / 0.45 замість 0.90 / 0.15,
+    який дав би поділ порівну за кількістю пунктів."""
+    weights = [0.3, 0.3, 0.3, 0.05, 0.05, 0.05]
+    by_count = [[0, 1, 2], [3, 4, 5]]
+    assert [round(sum(weights[i] for i in c), 2) for c in by_count] == [0.9, 0.15]   # хвіст, що був
+    chunks = fit.balanced_chunks(weights, 1.0, 6)
+    assert chunks == [[0, 1], [2, 3, 4, 5]]
+    assert [round(sum(weights[i] for i in c), 2) for c in chunks] == [0.6, 0.45]
+
+
+def test_нічия_за_рівною_кількістю() -> None:
+    """Однакова найлегша частина — лишається поділ порівну за кількістю (14 по 6 → 5/5/4)."""
+    assert [len(c) for c in fit.balanced_chunks([0.23, 0.23, 0.3, 0.23, 0.23], 1.0, 6)] == [3, 2]
+
+
+def test_поділ_за_вагою_не_перевищує_ліміт_пунктів_на_слайд() -> None:
+    """Поділ за вагою не дає слайда з більшою за `max_items` кількістю пунктів (R3-10): ліміт
+    діє й тоді, коли обирається поділ порівну ваги, а не порівну пунктів."""
+    import random
+
+    rng = random.Random(7)
+    for _ in range(3000):
+        weights = [rng.choice([0.1, 0.2, 0.5, 1.0, 1.5]) for _ in range(rng.randint(2, 16))]
+        max_items = rng.choice([3, 4, 6])
+        chunks = fit.balanced_chunks(weights, rng.choice([1.0, 1.5, 2.0, 3.0]), max_items)
+        assert sorted(i for chunk in chunks for i in chunk) == list(range(len(weights)))
+        assert all(len(chunk) <= max_items for chunk in chunks), (weights, max_items, chunks)
+
+
+def test_щільний_кегль_лишається_вісімнадцятим_нижче_нижнього_щабля() -> None:
+    """R3-10 / G0: щільний крок — 18 pt, строго нижче нижнього щабля шкали тіла."""
+    assert THEME.type.body_dense == 18 < THEME.type.body[-1]

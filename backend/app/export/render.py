@@ -45,11 +45,19 @@ PROVENANCE = (
 
 @dataclass(frozen=True, slots=True)
 class SourceRef:
-    """Одне джерело зі списку: номер [n], документ, сторінки."""
+    """Одне джерело зі списку: номер [n], документ, сторінки.
+
+    Для рисунків (`figures.py`) — ще й документ у базі: id, збережений файл, sha256
+    вмісту й фізичні сторінки фрагмента (з 1). У чаті вони порожні: рисунки — лише у файлі.
+    """
 
     ordinal: int
     title: str
     label: str = ""
+    document_id: str = ""
+    stored_path: str = ""
+    content_sha: str = ""
+    pages: tuple[int, ...] = ()
 
     @property
     def nice_title(self) -> str:

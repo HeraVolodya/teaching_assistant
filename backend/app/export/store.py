@@ -14,8 +14,9 @@ from dataclasses import dataclass, field
 from datetime import date
 from typing import cast
 
-from app.db.repositories import ChunkRepo
-from app.domain import RetrievedChunk
+from app.db.repositories import ChunkRepo, DocumentRepo
+from app.domain import Chunk, ChunkLevel, PageClass, RetrievedChunk
+from app.export import theme
 from app.export.intent import FORMATS, DocumentFormat, detect_document_request
 from app.export.outline import parse_markdown
 from app.export.render import RenderedFile, SourceRef, document_filename, render_document
@@ -145,9 +146,16 @@ def sources_from_map(con: sqlite3.Connection, mapping: dict[str, str]) -> dict[i
 
     Фрагмент, якого вже немає (документ видалено чи переіндексовано), просто
     випадає зі списку джерел: маркер у тексті лишається, але без підпису.
+
+    Для рисунків (`figures.py`) джерело несе ще й документ (id, файл, sha256) і
+    фізичні сторінки фрагмента: не більше `FIGURE_PAGES_PER_REF`, у межах файлу,
+    без сканів. Картка документа (L0) сторінок не має.
     """
     chunks = ChunkRepo(con)
+    documents = DocumentRepo(con)
     titles: dict[str, str] = {}
+    files: dict[str, tuple[str, str]] = {}
+    pages: dict[str, tuple[int, frozenset[int]]] = {}
     out: dict[int, SourceRef] = {}
     for key, uid in mapping.items():
         try:
@@ -157,10 +165,36 @@ def sources_from_map(con: sqlite3.Connection, mapping: dict[str, str]) -> dict[i
         chunk = chunks.by_uid(uid)
         if chunk is None:
             continue
-        if chunk.document_id not in titles:
-            titles[chunk.document_id] = chunks.document_title(chunk.document_id) or "Без назви"
-        out[ordinal] = SourceRef(ordinal, titles[chunk.document_id], chunk.citation_label())
+        doc_id = chunk.document_id
+        if doc_id not in titles:
+            titles[doc_id] = chunks.document_title(doc_id) or "Без назви"
+            document = documents.get(doc_id)
+            files[doc_id] = (document.stored_path, document.content_sha256) if document else ("", "")
+            pages[doc_id] = _page_bounds(con, doc_id, document.page_count if document else 0)
+        stored_path, sha = files[doc_id]
+        out[ordinal] = SourceRef(ordinal, titles[doc_id], chunk.citation_label(), document_id=doc_id,
+                                 stored_path=stored_path, content_sha=sha,
+                                 pages=_chunk_pages(chunk, *pages[doc_id]))
     return out
+
+
+def _page_bounds(con: sqlite3.Connection, document_id: str, page_count: int) -> tuple[int, frozenset[int]]:
+    """Остання фізична сторінка документа й скановані сторінки — один запит кожне."""
+    row = con.execute("SELECT MAX(page_number) AS last FROM pages WHERE document_id=?",
+                      (document_id,)).fetchone()
+    last = row["last"] if row is not None and row["last"] is not None else page_count
+    scanned = con.execute("SELECT page_number FROM pages WHERE document_id=? AND page_class=?",
+                          (document_id, PageClass.SCANNED.value)).fetchall()
+    return int(last or 0), frozenset(int(r["page_number"]) for r in scanned)
+
+
+def _chunk_pages(chunk: Chunk, last: int, scanned: frozenset[int]) -> tuple[int, ...]:
+    """Фізичні сторінки фрагмента (з 1) для рисунків: перші `FIGURE_PAGES_PER_REF`, без сканів."""
+    first = chunk.page_from
+    if chunk.level == ChunkLevel.DOCUMENT_CARD or first is None or first < 1:
+        return ()
+    end = min(chunk.page_to or first, first + theme.FIGURE_PAGES_PER_REF - 1)
+    return tuple(p for p in range(first, end + 1) if 1 <= p <= last and p not in scanned)
 
 
 # ------------------------------------------------------------- збирання

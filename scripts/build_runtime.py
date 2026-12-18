@@ -379,9 +379,18 @@ SELF_CHECK_CODE = (
     "print(sys.version.split()[0], config.APP_NAME, 'uvicorn', uvicorn.__version__, "
     "len(paths), 'ендпоїнтів')"
 )
+# Лише для збірки з воркером (pypdfium2 є тільки в ній): порожнє завдання дочірнього процесу
+# рисунків — з тими самими лімітами, що дає API (`figures._run`), — імпортує pypdfium2 і сам
+# `figure_extract`. Зламана дитина (DLL pdfium, помилка в модулі) зупиняє збірку, а не лишає
+# колоди мовчки без рисунків до наступної перезбірки.
+FIGURES_CHECK_CODE = (
+    "; import tempfile; from app.export import figure_extract, theme; "
+    "figure_extract.run({'cache_dir': tempfile.gettempdir(), 'docs': [], "
+    "'limits': {**theme.FIGURE_LIMITS, 'bitmaps': theme.FIGURE_BITMAPS_PER_DECK}})"
+)
 
 
-def self_check(runtime_dir: Path) -> None:
+def self_check(runtime_dir: Path, *, extras: list[str]) -> None:
     """Перевірити, що рантайм запускається і що застосунок ЗБИРАЄТЬСЯ ЦІЛКОМ.
 
     ІМПОРТУЄМО `app.main`, А НЕ ЛИШЕ `app.config`. Попередня версія перевіряла
@@ -404,9 +413,12 @@ def self_check(runtime_dir: Path) -> None:
     не `PYTHONUTF8`: інакше `APP_NAME` українською вбив би перевірку
     UnicodeEncodeError на windows-раннері. `ASISTENT_STUB` не починається з
     `PYTHON`, тож `-E` його не чіпає.
+
+    Зі `worker` у `extras` до перевірки додається `FIGURES_CHECK_CODE`.
     """
     py = python_executable(runtime_dir)
-    run([str(py), "-I", "-X", "utf8", "-c", SELF_CHECK_CODE], env={**os.environ, "ASISTENT_STUB": "1"})
+    code = SELF_CHECK_CODE + (FIGURES_CHECK_CODE if "worker" in extras else "")
+    run([str(py), "-I", "-X", "utf8", "-c", code], env={**os.environ, "ASISTENT_STUB": "1"})
 
 
 def write_manifest(runtime_dir: Path, *, extras: list[str], size: int) -> dict:
@@ -480,7 +492,7 @@ def main(argv: list[str] | None = None) -> int:
     fix_macos_install_names(out_dir)
 
     if not args.skip_self_check:
-        self_check(out_dir)
+        self_check(out_dir, extras=extras)
 
     size = dir_size(out_dir)
     manifest = write_manifest(out_dir, extras=extras, size=size)

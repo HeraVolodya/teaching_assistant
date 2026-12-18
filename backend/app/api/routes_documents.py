@@ -42,6 +42,7 @@ from app.api.schemas import (
 from app.api.state import Services
 from app.db.repositories import ChunkRepo, CollectionRepo, DocumentRepo, JobRepo, PageRepo
 from app.domain import DocStatus, Document, IngestMode, JobType, new_id
+from app.export import figures
 from app.ingestion.convert import remove_renditions, view_file
 from app.ingestion.formats import ACCEPTED_SUFFIXES, accepted_label
 from app.jobs.pipeline import resolve_document_path
@@ -260,6 +261,7 @@ def delete_document(request: Request, document_id: str) -> None:
     except OSError as exc:  # pragma: no cover — файл зайнятий читачем на Windows
         log.warning("Не вдалося видалити файл %s: %s", path, exc)
     remove_renditions(path.parent, path.stem)
+    figures.forget(document_id)
     services.queue.enqueue_once(JobType.INDEX, collection_id=document.collection_id)
 
 

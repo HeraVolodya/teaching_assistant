@@ -6,13 +6,18 @@
 
   1. питання самоперевірки → `quiz`;
   2. таблиця → `table`;
-  3. цитата `> …` → `quote`;
-  4. нумерований список чи «Порядок / Етапи …» → кроки (`steps_h` / `steps_v`);
-  5. у кожному пункті число з одиницею → великі числа (`stats`);
-  6. «Термін — пояснення» → картки (`cards`);
-  7. два підзаголовки з пунктами → дві колонки (`two_column`);
-  8. прості тези → по колу `icon_rows → icon_grid → bullets`;
-  9. підпункти чи інші підзаголовки → тези (`bullets`).
+  3. «Головне», «Висновки», «Підсумки» з 2–5 пунктами → висновки (`takeaways`);
+  4. цитата `> …` → `quote`;
+  5. нумерований список чи «Порядок / Етапи …» → кроки (`steps_h` / `steps_v`);
+  6. у кожному пункті число з одиницею → великі числа (`stats`);
+  7. одне-два числа з одиницею чи діапазоном серед тез → тези й велике число (`stat_callout`);
+  8. «Термін — пояснення» → картки (`cards`);
+  9. два підзаголовки з пунктами → дві колонки (`two_column`);
+ 10. прості тези → по колу `icon_rows → icon_grid → bullets`;
+ 11. підпункти чи інші підзаголовки → тези (`bullets`).
+
+Рисунок поруч із текстом (`figure_text`) обирає не цей модуль, а рендерер: лише
+там, де для процитованої сторінки є придатний рисунок.
 
 Два сусідні слайди не мають однакового макета: повтор замінюється
 альтернативою, а тези — дзеркальним варіантом `bullets_r`. Виняток —
@@ -35,12 +40,18 @@ __all__ = [
     "SUB",
     "SlideKind",
     "SlidePlan",
+    "bullets_after",
     "candidates",
     "card_of",
     "choose",
     "continued",
+    "continued_title",
     "degrade",
+    "family_alternatives",
+    "glue_references",
     "is_subheading",
+    "is_takeaways",
+    "keeps_with_next",
     "numeric_column",
     "stat_of",
     "term_definition",
@@ -48,7 +59,8 @@ __all__ = [
 ]
 
 SlideKind = Literal["bullets", "bullets_r", "icon_rows", "icon_grid", "cards", "steps_h", "steps_v",
-                    "stats", "two_column", "quote", "table", "table_chart", "quiz"]
+                    "stats", "two_column", "quote", "table", "table_chart", "quiz", "takeaways",
+                    "stat_callout", "figure_text"]
 
 # Позначка підпункту в рядку плану слайда (символу \x00 у тексті моделі не буває).
 SUB = "\x00"
@@ -57,28 +69,66 @@ MAX_ITEMS = 6
 
 PLAIN_KINDS: tuple[SlideKind, ...] = ("icon_rows", "icon_grid", "bullets")
 # Вигляд цих слайдів задають дані, тож повтор поспіль дозволено.
-_EXEMPT: frozenset[str] = frozenset({"quiz", "table", "table_chart"})
+_EXEMPT: frozenset[str] = frozenset({"quiz", "table", "table_chart", "takeaways"})
 
 _STEPS_TITLE = re.compile(r"порядок|етап|послідовн|алгоритм|кроки|стаді|черговіст", re.IGNORECASE)
+# Заголовок слайда висновків (A-6): можна з «:» наприкінці чи в **…**.
+_TAKEAWAYS_TITLE = re.compile(r"^\**\s*(?:головне|висновки|підсумки|ключові\s+висновки)\s*:?\s*\**\s*:?$",
+                              re.IGNORECASE)
 _SUBHEADING = re.compile(r"^\*\*[^*]+\*\*$")
 _NUMBER_CELL = re.compile(r"^[-−]?\d+(?:[  ]\d{3})*(?:[.,]\d+)?$")
-# Число на слайді «великих чисел». Не частина позначення (Д-30, 2С1, ДСТУ 3008),
-# не номер статті, сторінки, рисунка чи наказу. Рахується, лише якщо має
-# одиницю, відсоток, діапазон або щонайменше дві цифри. Одиниці й словами
-# («30 хвилин»), щоб на плитці число не втрачало змісту.
+# Тире й дефіси, якими пишуть діапазон: дефіс, U+2010, U+2011, «–», «—», мінус. Один клас — і для
+# пошуку числа, і для посилання, і для шва підпису (AL-C-15).
+_DASHES = "\u2010\u2011\u2013\u2014\u2212-"
+_DASH = f"[{_DASHES}]"
+# Число на слайді «великих чисел». Не частина позначення (Д-30, 2С1, ДСТУ 3008) і не друга половина
+# діапазону (число просто після тире чи дефіса): діапазон береться з першого числа. Номери статей,
+# сторінок, рисунків, наказів — це посилання (`_REF`), а не показник. Рахується, лише якщо має
+# одиницю, відсоток, діапазон або щонайменше дві цифри. Одиниці й словами («30 хвилин»), щоб на
+# плитці число не втрачало змісту; складена одиниця — ціла («90 км/год»). Знак, що стоїть просто
+# перед числом («±5 %», «+10 °C», «−5», «~5 м»), і весь діапазон зі знаками («−5 – +10 °C», «−5…+10»)
+# — частина значення, а не підпису (AQ-5): у підписі він «звисав» би («Допуск ±»).
+_SIGN = "[±+~≈−-]"
+# Число: одна–три цифри, далі групи тисяч через пробіл чи NBSP, і дробова частина: «15», «1 000»,
+# «2,5», «12 500,5». Один опис для `_STAT` і `_STAT_LEAD` (разом з одиницею), щоб межа «від N до» і
+# саме число не розходились (AQ-7). Межа діапазону — ще й число без розділювача тисяч («500–1000 м»,
+# «від 1000 до 15 км»): саме по собі воно, як рік, показником не стає.
+_NUMBER = r"\d{1,3}(?:[ \u00a0]\d{3})*(?:[.,]\d+)?"
+_BOUND = rf"(?:{_NUMBER}|\d+(?:[.,]\d+)?)"
+_UNIT = (r"\s?(?:%|кілометр(?:ів|и|а)?|метр(?:ів|и|а)?|хвилин[иау]?|годин[иау]?|секунд[иау]?"
+         r"|відсотк(?:ів|и|а)|км|мм|см|м|с|хв|год|кг|т|°[CС]?|тис\.?|млн)(?:/[^\W\d_]{1,6})?")
 _STAT = re.compile(
-    r"(?<![\w\-№])(?<!ст\. )(?<!п\. )(?<!с\. )(?<!рис\. )(?<!табл\. )(?<!№ )"
-    r"(?P<num>\d{1,3}(?:[  ]\d{3})*(?:[.,]\d+)?)"
-    r"(?P<range>\s?[–-]\s?\d+(?:[.,]\d+)?)?"
-    r"(?P<unit>\s?(?:%|кілометр(?:ів|и|а)?|метр(?:ів|и|а)?|хвилин[иау]?|годин[иау]?|секунд[иау]?"
-    r"|відсотк(?:ів|и|а)|км|мм|см|м|с|хв|год|кг|т|°|тис\.?|млн))?"
-    r"(?![\w\-])"
+    rf"(?<![\w№{_DASHES}])"
+    rf"(?P<num>{_SIGN}?{_NUMBER})"
+    rf"(?P<range>\s?(?:{_DASH}|…|\.\.\.)\s?{_SIGN}?{_BOUND})?"
+    rf"(?P<unit>{_UNIT})?"
+    rf"(?![\w{_DASHES}])"
 )
+# Посилання на джерело: скорочення й номер чи діапазон — «(с. 217–218)», «с. 45», «стор. 12‑13»,
+# «pp. 7–9», «п. 45–47», «ст. 12», «рис. 10–12», «табл. 3», «№ 12–13», «розд. 2», «гл. 3», «ч. 2»,
+# «с. 12, 15», «п. 4.2.1»; і словом — «на сторінці 45», «page 7». Число з нього — не показник,
+# а саме посилання лишається дослівним (MQ-D9, AL-C-15, AL-C-16). «30 с. 12» — це секунди, а не
+# сторінка: перед «с.» не стоїть число з однієї–трьох цифр («2020 № 376», «2020 с. 44» — посилання).
+_REF_NUMBER = rf"\d+(?:\.\d+)*(?:\s?{_DASH}\s?\d+(?:\.\d+)*)?"
+_SECONDS = r"(?<!(?<!\d)\d\s)(?<!(?<!\d)\d\d\s)(?<!(?<!\d)\d\d\d\s)"
+_REF = re.compile(
+    r"(?<![\w.])"
+    rf"(?:(?:сс|стор|стр|pp|p|пп|п|ст|рис|табл|розд|гл|ч|{_SECONDS}с)\.\s?|№\s?"
+    r"|(?:сторін(?:ка|ки|ку|ці|ках|ок|кою)|pages?)\s)"
+    rf"{_REF_NUMBER}(?:\s?,\s?{_REF_NUMBER}(?![\w%]|\s[^\W\d_]))*",
+    re.IGNORECASE,
+)
+# Джерело в дужках із роком: «(Бойовий статут, 2019)», «(2019)». Рік — не показник (AL-C-16).
+# Рік поза такими дужками («у 2023 р.») лишається звичайним числом.
+_CITED_YEAR = re.compile(r"\((?:[^()]*,\s?)?(?:1[89]|20)\d{2}(?:,[^()]*)?\)")
+# Цитата в лапках лишається дослівною: число з неї великим не стає (MQ-D9).
+_QUOTED = re.compile(r"«[^«»]*»|\"[^\"]*\"|“[^“”]*”|„[^„“”]*[“”]")
 # Прийменник чи оцінка просто перед числом — частина значення: «до 15 км», «понад 90 %»,
-# «від 2 до 3 хв»; у підписі вони «звисали» б («Дальність до»).
+# «від 2 до 3 хв», «від −5 до +10 °C», «від 1 000 до 2 000 м», «від 15 м до 20 м», «(до 15 км)», «≈ 5 м»;
+# у підписі вони «звисали» б («Дальність до», «Дальність (до)», «Похибка ≈»).
 _STAT_LEAD = re.compile(
-    r"(?:^|(?<=\s))(?P<lead>(?:не\s+)?(?:менше|більше)|понад|близько|приблизно|майже|протягом|через"
-    r"|після|від\s+\d+(?:[.,]\d+)?\s+до|від|до|за|на|по|зі|із|з|у|в)\s+$",
+    r"(?:^|(?<=[\s(]))(?P<lead>(?:не\s+)?(?:менше|більше)|понад|близько|приблизно|майже|протягом|через"
+    rf"|після|від\s+{_SIGN}?{_BOUND}(?:{_UNIT})?\s+до|від|до|за|на|по|зі|із|з|у|в|[±~≈])\s+$",
     re.IGNORECASE,
 )
 # «**Термін** — пояснення», «**Термін**: пояснення», «**Термін:** пояснення».
@@ -129,6 +179,12 @@ def is_subheading(item: str) -> bool:
     return bool(_SUBHEADING.match(item.strip()))
 
 
+def keeps_with_next(item: str) -> bool:
+    """Підзаголовок чи вступ до переліку («…:») не закінчує частину розділу: він переходить на
+    наступний слайд разом зі своїм першим пунктом (MQ-D7)."""
+    return is_subheading(item) or _visible(item).rstrip().endswith(":")
+
+
 def _visible(item: str) -> str:
     """Те, що побачить слухач: без «>», маркерів [n] і розмітки."""
     return plain(strip_markers(unquote(item.removeprefix(SUB))))
@@ -150,44 +206,113 @@ def term_definition(item: str) -> tuple[str, str] | None:
     return term, rest
 
 
-def stat_of(item: str) -> tuple[str, str] | None:
+def stat_of(item: str, *, strict: bool = False) -> tuple[str, str] | None:
     """«Дальність до 15 км [2]» → («до 15 км», «Дальність [2]»); інакше None.
 
-    Число шукається в тексті без маркерів [n], а з підпису вирізається перше
-    входження ПОЗА маркерами: у «[12] … 12 гармат» номер джерела лишається цілим.
-    Прийменник просто перед числом («до», «понад», «від 2 до»…) іде в значення.
+    Число шукається в тексті без маркерів [n] і поза `_kept`: маркерами, посиланнями на джерело
+    («(с. 217–218)», «п. 45–47», «на сторінці 45»), джерелом із роком у дужках і цитатами (MQ-D9,
+    AL-C-15, AL-C-16). Прийменник просто перед числом («до», «понад», «від 2 до»…) іде в значення.
+    Підпис — пункт без значення (`_label_around`); якщо без значення речення лишається
+    неповним («для гармат —; для БМР…», «має гармат», «Тривалість. 15 гармат»), пункт числом не
+    стає (MQ-D10).
+    `strict=True` — лише число з одиницею чи діапазоном: рік («у 2022 році») чи
+    кількість без одиниці («10 бійців») великим числом не стає.
     """
     text = plain(unquote(item.removeprefix(SUB)))
     clean = strip_markers(text)
+    kept = _kept(clean)
     for found in _STAT.finditer(clean):
-        digits = re.sub(r"\D", "", found.group("num"))
-        if not (found.group("unit") or found.group("range") or len(digits) >= 2):
+        if _overlaps(kept, found.start(), found.end()):
             continue
+        measured = bool(found.group("unit") or found.group("range"))
+        digits = re.sub(r"\D", "", found.group("num"))
+        if strict and not measured:
+            continue
+        if not (measured or len(digits) >= 2):
+            continue
+        if _RANGE_START.search(clean, 0, found.start()) and _RANGE_END.match(clean, found.end()):
+            continue                                    # «від −15 до −20 °C»: значення — увесь діапазон
         lead = _STAT_LEAD.search(clean, 0, found.start())
+        if lead and lead.group("lead").lower() == "до" and _RANGE_FROM.search(clean, 0, lead.start("lead")):
+            return None                                 # «від N …» без «до M»: діапазон розірвано (AQ-7)
         # Якщо між прийменником і числом стоїть маркер, прийменник лишається в підписі.
         for start in [*([lead.start("lead")] if lead else []), found.start()]:
             value = clean[start:found.end()].strip()
-            label = _label_without(text, value)
-            if label is not None:
-                return value, label
+            span = _whole(text, value)
+            if span is not None:
+                label = _label_around(text, *span, bare=not measured)
+                return None if label is None else (value, label)
     return None
 
 
-def _label_without(text: str, value: str) -> str | None:
-    spans = [m.span() for m in MARKER_RE.finditer(text)]
+def _kept(text: str) -> list[tuple[int, int]]:
+    """Проміжки, з яких число не береться і які підпис лишає дослівно: маркери [n], посилання
+    на джерело, джерело з роком у дужках і цитати в лапках (MQ-D9, AL-C-15, AL-C-16)."""
+    patterns = (MARKER_RE, _REF, _CITED_YEAR, _QUOTED)
+    return [m.span() for pattern in patterns for m in pattern.finditer(text)]
+
+
+def _overlaps(spans: Sequence[tuple[int, int]], start: int, end: int) -> bool:
+    return any(a < end and start < b for a, b in spans)
+
+
+def _whole(text: str, value: str) -> tuple[int, int] | None:
+    """Перше входження значення цілими словами й поза `_kept`; такого немає — None."""
+    spans = _kept(text)
     start = 0
     while (index := text.find(value, start)) >= 0:
-        if not any(a <= index < b for a, b in spans):
-            break
+        end = index + len(value)
+        whole = not (text[index - 1:index].isalnum() or text[end:end + 1].isalnum())
+        if whole and not _overlaps(spans, index, end):
+            return index, end
         start = index + 1
-    else:
+    return None
+
+
+# Перша межа діапазону «від X до Y» — не окреме значення: діапазон береться з другої межі разом із
+# прийменником (`_STAT_LEAD`).
+_RANGE_START = re.compile(r"(?:^|(?<=[\s(]))від\s+$", re.IGNORECASE)
+_RANGE_END = re.compile(rf"\s+до\s+{_SIGN}?\d", re.IGNORECASE)
+# «від N» з одиницею чи словом просто перед прийменником «до» значення: «від» лишився б у підписі, а
+# діапазон — розірваним («Час від 15 пострілів до 20 хв» у строгому режимі, AQ-7). Такий пункт числом
+# не стає.
+_RANGE_FROM = re.compile(rf"(?:^|(?<=[\s(]))від\s+{_SIGN}?{_BOUND}(?:\s?[^\W\d_]+\.?)?\s+$", re.IGNORECASE)
+# Після значення лише маркери й кінцевий знак: «… 15 км [1].»
+_TAIL = re.compile(r"(?:[\s.!?…]|\[\d{1,3}\])*")
+# Розділювачі, що «звисають» на краю підпису: «Дальність стрільби — [1]».
+_SEPARATORS = " ,;:/" + _DASHES
+
+
+def _label_around(text: str, start: int, end: int, *, bare: bool) -> str | None:
+    """Підпис — пункт без значення `text[start:end]`. Шов чиститься лише на місці значення, тож
+    решта пункту, зокрема посилання й цитати, лишається як була. None — без значення речення
+    неповне (MQ-D10): тире, двокрапка чи скісна риска перед ним при тексті далі; «;» чи «/»
+    одразу після; кінець речення одразу після, а далі ще текст («Тривалість. 15 гармат»);
+    число без одиниці, за яким іде слово («має гармат», «на прицілі подається»)."""
+    left, right = text[:start].rstrip(), text[end:].lstrip()
+    if left.endswith("(") and right.startswith(")"):         # значення — уся дужка: «Дальність (до 15 км)»
+        left, right = left[:-1].rstrip(), right[1:].lstrip()
+    if left.endswith(("±", "+", "~", "≈")):                  # знак без числа звисав би: «Допуск ±» (AQ-5)
         return None
-    label = text[:index] + text[index + len(value):]
-    label = re.sub(r"\s{2,}", " ", label)
-    label = re.sub(r"\s+([,.;:])", r"\1", label)
-    # Розділювач, що «звис» перед кінцевими маркерами: «Дальність стрільби — [1]».
-    label = re.sub(r"[\s,;:—–-]+((?:\s*\[\d{1,3}\])+)$", r" \1", label).strip(" ,;:—–-")
-    return label[:1].upper() + label[1:]
+    if _TAIL.fullmatch(right):
+        left = left.rstrip(_SEPARATORS)
+        label = f"{left} {right}" if left and right.startswith("[") else left + right
+    elif (bare and right[0].isalpha()) or right[0] in ";/.!?…":
+        return None
+    elif not left:
+        label = right.lstrip(_SEPARATORS)
+    elif left[-1] in ":/" + _DASHES:
+        return None
+    else:
+        label = left + right if right[0] in ",:)" or left.endswith("(") else f"{left} {right}"
+    # Підпис, що починається посиланням, лишається як є: «стор.» не стає «Стор.».
+    return label if _REF.match(label) else label[:1].upper() + label[1:]
+
+
+def glue_references(text: str) -> str:
+    """Посилання на джерело — одним словом для переносу: пробіли в ньому нерозривні, тож «(с. 217»
+    не рветься після «с.» (MQ-D11). Видимі знаки ті самі."""
+    return _REF.sub(lambda m: re.sub(r"\s", "\u00a0", m.group()), text)
 
 
 def card_of(item: str, *, stats: bool = False) -> tuple[str, str]:
@@ -238,6 +363,19 @@ def _is_stats(plan: SlidePlan) -> bool:
         len(_visible(i)) <= 140 and stat_of(i) is not None for i in plan.items)
 
 
+def is_takeaways(plan: SlidePlan) -> bool:
+    """«Головне» з 2–5 пунктами; підпункт стає окремим рядком — висновки пласкі (AL-P-23)."""
+    return bool(_TAKEAWAYS_TITLE.match(plan.title.strip())) and 2 <= len(plan.items) <= 5
+
+
+def _is_stat_callout(plan: SlidePlan) -> bool:
+    """3–6 тез, з яких рівно одна-дві мають число з одиницею чи діапазоном (AL-P-12)."""
+    if not 3 <= len(plan.items) <= 6:
+        return False
+    found = sum(stat_of(item, strict=True) is not None for item in plan.items)
+    return 1 <= found <= 2
+
+
 def _is_cards(plan: SlidePlan) -> bool:
     terms = sum(term_definition(i) is not None for i in plan.items)
     return 2 <= len(plan.items) <= 6 and terms * 3 >= 2 * len(plan.items)
@@ -268,6 +406,9 @@ def candidates(plan: SlidePlan) -> list[SlideKind]:
         return ["quiz"]
     if plan.table is not None:
         return ["table_chart", "table"] if _is_chart(plan) else ["table"]
+    if is_takeaways(plan):
+        # Раніше за підпункти й підзаголовки: «Головне» з підпунктом — однаково висновки.
+        return ["takeaways"]
     if any(item.startswith(SUB) for item in plan.items):
         # Ієрархію пунктів передають лише тези з відступами.
         return ["bullets"]
@@ -281,6 +422,8 @@ def candidates(plan: SlidePlan) -> list[SlideKind]:
         out.append(_steps_kind(plan))
     if _is_stats(plan):
         out.append("stats")
+    elif _is_stat_callout(plan):
+        out.append("stat_callout")
     if _is_cards(plan):
         out.append("cards")
     out += [kind for kind in PLAIN_KINDS if _plain_eligible(kind, plan)]
@@ -299,10 +442,13 @@ def _alternate(kind: SlideKind, plan: SlidePlan) -> SlideKind | None:
         return "steps_h" if _steps_kind(plan) == "steps_h" else None
     if kind == "stats":
         return "cards"
+    if kind == "stat_callout":
+        return "icon_rows" if _plain_eligible("icon_rows", plan) else None
     return None
 
 
-def _bullets_after(previous: SlideKind | None) -> SlideKind:
+def bullets_after(previous: SlideKind | None) -> SlideKind:
+    """Тези, що не повторюють сусіда: після `bullets` — дзеркальні `bullets_r`."""
     return "bullets_r" if previous == "bullets" else "bullets"
 
 
@@ -323,13 +469,13 @@ def choose(plan: SlidePlan, *, previous: SlideKind | None,
         if primary != previous:
             return primary
         alternate = _alternate(primary, plan)
-        return alternate if alternate is not None else _bullets_after(previous)
+        return alternate if alternate is not None else bullets_after(previous)
     last = "bullets" if last_plain == "bullets_r" else last_plain
     begin = PLAIN_KINDS.index(last) + 1 if last in PLAIN_KINDS else 0
     for kind in PLAIN_KINDS[begin:] + PLAIN_KINDS[:begin]:
         if kind in found and kind != previous:
             return kind
-    return _bullets_after(previous)
+    return bullets_after(previous)
 
 
 # Що брати, коли текст не вміщується в макет навіть на нижньому кеглі.
@@ -343,6 +489,9 @@ _CHAIN: dict[str, tuple[SlideKind, ...]] = {
     "two_column": ("bullets",),
     "quote": ("bullets",),
     "table_chart": ("table",),
+    "stat_callout": ("bullets",),
+    "figure_text": ("bullets",),
+    "takeaways": ("bullets",),
 }
 # Ці макети вміщують будь-що: зайве переходить на «(продовження)».
 _ALWAYS_FIT: frozenset[str] = frozenset({"bullets", "bullets_r", "table", "quiz"})
@@ -362,10 +511,45 @@ def degrade(kind: SlideKind, *, previous: SlideKind | None,
             continue
         if candidate in _ALWAYS_FIT or fits(candidate):
             return candidate
-    return _bullets_after(previous)
+    return bullets_after(previous)
+
+
+def family_alternatives(kind: SlideKind, plan: SlidePlan) -> list[SlideKind]:
+    """Чим замінити розріджений слайд, не змінюючи його форми (R3-1).
+
+    Кроки лишаються кроками (`steps_h` ↔ `steps_v`), числа можуть стати картками
+    (значення — заголовок картки), а прості тези йдуть по колу простих макетів.
+    Фіксовані форми — картки, цитата, висновки, дві колонки, число з тезами,
+    таблиця, вікторина, рисунок — не замінюються: такий слайд позначається
+    `sparse_unavoidable`. Прості тези беруть лише макет, придатний за змістом
+    (`candidates`): тези з підпунктами чи підзаголовками й записи таблиці лишаються
+    тезами, бо рядки й плитки зі значками ієрархії не передають.
+    """
+    if kind == "steps_h":
+        return ["steps_v"]
+    if kind == "steps_v":
+        return ["steps_h"] if _steps_kind(plan) == "steps_h" else []
+    if kind == "stats":
+        return ["cards"]
+    if kind in (*PLAIN_KINDS, "bullets_r"):
+        own = "bullets" if kind == "bullets_r" else kind
+        begin = PLAIN_KINDS.index(own) + 1
+        rotation = PLAIN_KINDS[begin:] + PLAIN_KINDS[:begin]
+        allowed = candidates(plan)
+        return [k for k in rotation if k != own and k in allowed]
+    return []
 
 
 # ------------------------------------------------------------------ поділ
+def continued_title(title: str) -> str:
+    """Заголовок слайда-продовження: «… (продовження)». Заголовок, що вже закінчується дужкою,
+    продовжує її: «… (приклади, продовження)», без другої пари дужок (MQ-D3)."""
+    stripped = title.rstrip()
+    if stripped.endswith(")") and "(" in stripped:
+        return f"{stripped[:-1]}, продовження)"
+    return f"{title} (продовження)"
+
+
 def continued(plan: SlidePlan, kind: SlideKind, chunks: Sequence[Sequence[int]]) -> list[SlidePlan]:
     """Розділ → слайди за готовими групами (пунктів, рядків таблиці чи питань).
 
@@ -377,7 +561,7 @@ def continued(plan: SlidePlan, kind: SlideKind, chunks: Sequence[Sequence[int]])
         part = replace(plan, items=[], table=None, quiz=None, continuation=index > 0,
                        section_kind=kind, title_markers=list(plan.title_markers))
         if index:
-            part.title = f"{plan.title} (продовження)"
+            part.title = continued_title(plan.title)
         first = chunk[0] if chunk else 0
         if plan.quiz is not None:
             part.quiz = [plan.quiz[i] for i in chunk]

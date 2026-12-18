@@ -47,6 +47,7 @@ from app.api import (  # noqa: E402
 from app.api.state import Services, build_services  # noqa: E402
 from app.api.watcher import JobWatcher  # noqa: E402
 from app.config import UnsafeDataDirectory  # noqa: E402
+from app.export import figures  # noqa: E402
 from app.jobs.supervisor import create_supervisor  # noqa: E402
 from app.net_guard import OutboundNetworkBlocked  # noqa: E402
 from app.settings import Settings, get_settings  # noqa: E402
@@ -83,6 +84,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         resolved = settings or get_settings()
         services = build_services(resolved)
+        # Рисунки слайдів: оригінали й кеш (дочірній процес пише туди, API лише читає).
+        figures.configure(services.paths.documents_dir, services.paths.cache_dir)
         services.events.attach_loop()
         services.loop = asyncio.get_running_loop()
         application.state.services = services
@@ -117,6 +120,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if services.supervisor is not None:
                 await services.supervisor.stop()
             services.close()
+            figures.configure(None)
 
     application = FastAPI(
         title="Асистент — локальний AI-асистент викладача",

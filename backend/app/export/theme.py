@@ -5,8 +5,11 @@
 титул і підсумок, світлі слайди змісту), наскрізний мотив — значки в
 заповнених колах, — і жодних ліній під заголовками чи кольорових смуг.
 
-Кеглі — лише зі шкал нижче. Текст, що не вміщується навіть на нижньому щаблі,
-не дрібнішає далі, а переходить на наступний слайд (`fit.py`, `render_pptx.py`).
+Кеглі — лише зі шкал нижче, і це шкала SKILL у pt13 (кегль на полотні 13,333 × 7,5:
+SKILL 36–44 → 48–58,7, 14–16 → 18,7–21,3). Текст, що не вміщується навіть на
+нижньому щаблі, не дрібнішає далі, а переходить на наступний слайд (`fit.py`,
+`render_pptx.py`). Порожнє місце заповнюють більші елементи, а не довільні
+проміжки: проміжки між блоками — лише `gap_s` і `gap_l`, усередині блоку — `inner_gap`.
 
 Модуль не імпортує python-pptx: він потрібен і чистим модулям вимірювання та
 вибору макета. Шаблон .potx Інституту, якщо з'явиться, замінить саме цей файл.
@@ -17,8 +20,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field, fields
 
 __all__ = [
+    "AUDIT_RELAYOUT",
     "CHARTS_ENABLED",
+    "DENSE_SHARE",
+    "FIGURES_ENABLED",
+    "FIGURES_PER_DECK",
+    "FIGURE_BACKOFF_S",
+    "FIGURE_BITMAPS_PER_DECK",
+    "FIGURE_LIMITS",
+    "FIGURE_PAGES_PER_REF",
+    "FIGURE_TIMEOUT_S",
     "THEME",
+    "Box",
+    "Fill",
     "Fonts",
     "Geometry",
     "Palette",
@@ -29,9 +43,37 @@ __all__ = [
     "marker_size",
 ]
 
-# Нативна діаграма поруч із числовою таблицею (крок 7). Вимикач — на випадок,
+# Вимикачі — це правки коду й перезбирання інсталятора, а не налаштування в застосунку.
+# Нативна діаграма поруч із числовою таблицею. Вимикач — на випадок,
 # якщо якась версія PowerPoint відкриє її з «відновленням».
 CHARTS_ENABLED = True
+# Перевірка розміщення після розкладки (`audit.py`) і заміна макета розрідженого слайда.
+AUDIT_RELAYOUT = True
+# Рисунки зі сторінок процитованих PDF (`figures.py`): не більше стількох на колоду,
+# не більше стількох растрів на колоду, тайм-аут дочірнього процесу й сторінок на посилання.
+FIGURES_ENABLED = True
+FIGURES_PER_DECK = 3
+FIGURE_BITMAPS_PER_DECK = 8
+FIGURE_TIMEOUT_S = 8.0
+FIGURE_BACKOFF_S = 600.0       # процес упав, не дійшовши до документа (імпорт, DLL): пауза до повтору
+FIGURE_PAGES_PER_REF = 3
+# Щільний крок (`TypeScale.body_dense`): не більше цієї частки символів тексту колоди. Понад
+# половину тексту лишається на нижньому щаблі й вище, тож медіана тексту — не нижче нього (G2).
+DENSE_SHARE = 0.40
+# Фільтри рисунка: їх отримує дочірній процес у `limits` завдання, інших порогів у нього немає.
+FIGURE_LIMITS: dict[str, float] = {
+    "min_area_share": 0.04,          # частка площі сторінки: не дрібниця
+    "max_area_share": 0.80,          # і не підкладка на всю сторінку
+    "min_short_px": 200,             # коротша сторона, пікселів
+    "max_aspect": 3.0,               # не смуга: від 1:3 до 3:1
+    "min_stddev": 12.0,              # не однотонна пляма (сірий)
+    "max_long_px": 1600,             # довша сторона після зменшення
+    "jpeg_quality": 85,
+    "max_megapixels": 25.0,          # більше — не розгортаємо
+    "scan_share": 0.80,              # зображення вкривають понад 80 % сторінки — це скан
+    "logo_pages": 3,                 # той самий малюнок на стількох сторінках — логотип
+    "png_colors": 64,                # менше кольорів — PNG, інакше JPEG
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +87,7 @@ class Palette:
     accent: str = "D98E2B"           # бурштиновий: лише на темних слайдах
     ink: str = "1F2933"              # основний текст
     muted: str = "5F6B76"            # підписи, маркери [n], колонтитул
-    surface: str = "F3F5F0"          # картки, панелі, кнопки, смуги таблиці
+    surface: str = "F3F5F0"          # картки, кнопки, смуги таблиці — не «чорнило» (`_content_box`, G0-1)
     paper: str = "FFFFFF"            # тло слайдів змісту
     on_dark: str = "FFFFFF"          # текст і гліфи на темному чи оливковому
     on_dark_muted: str = "C9D1C3"    # другорядний текст на темному
@@ -66,25 +108,34 @@ class Fonts:
 
 @dataclass(frozen=True, slots=True)
 class TypeScale:
-    """Шкали кеглів (pt), від більшого до меншого. Останній щабель — підлога."""
+    """Шкали кеглів (pt на полотні 13,333 × 7,5), від більшого до меншого. Останній щабель — підлога.
 
-    cover: tuple[int, ...] = (44, 40, 36, 32)
-    title: tuple[int, ...] = (36, 32, 28)            # один кегль на всю колоду
-    body: tuple[int, ...] = (18, 16, 14)
-    card_head: tuple[int, ...] = (20, 18, 16)
-    card_body: tuple[int, ...] = (16, 14)
-    stat: tuple[int, ...] = (60, 54, 48, 40)
-    table: tuple[int, ...] = (16, 14, 12)            # один кегль на всю таблицю
-    quiz_q: tuple[int, ...] = (20, 18, 16)
-    quiz_a: tuple[int, ...] = (16, 14)
-    caption: tuple[int, ...] = (12, 11, 10)
+    Це таблиця SKILL, перерахована на наше полотно (× 4/3): заголовок 48–58,7,
+    текст 18,7–21,3. Навіть у найгіршому разі заголовок / текст = 48 / 21 ≥ 2,25.
+    """
+
+    cover: tuple[int, ...] = (60, 54, 48)
+    title: tuple[int, ...] = (54, 50, 48)            # один кегль на всю колоду
+    body: tuple[int, ...] = (21, 20, 19)
+    card_head: tuple[int, ...] = (30, 28)            # заголовок розділу SKILL
+    card_body: tuple[int, ...] = (20, 19)
+    stat: tuple[int, ...] = (96, 88, 80)
+    table: tuple[int, ...] = (20, 19)                # один кегль на всю таблицю
+    quiz_q: tuple[int, ...] = (21, 20, 19)           # шкала тексту, жирним (G0-2)
+    quiz_a: tuple[int, ...] = (20, 19)
+    caption: tuple[int, ...] = (16, 14)
+    takeaway: tuple[int, ...] = (28, 27)             # «Головне»: заголовок розділу SKILL (G0-2)
+    contents: tuple[int, ...] = (21, 20, 19)         # кнопки змісту: підлога = підлога тексту
     # Фіксовані кеглі.
-    footer: int = 10                                 # джерела внизу й номер «n / усього»
-    nav: int = 12                                    # кнопка «☰ Зміст»
-    kicker: int = 14                                 # «НАВЧАЛЬНА ПРЕЗЕНТАЦІЯ»
-    subtitle: int = 18                               # підзаголовок титулу й підсумку
-    hint: int = 11                                   # підказка на слайді змісту
-    provenance: int = 12                             # примітка про походження на підсумку
+    # Щільний крок тексту: лише частини розділу на кількох слайдах і лише тоді, коли він
+    # заощаджує слайд, у межах `DENSE_SHARE` символів колоди (R3-10; відхилення від SKILL на 0,5 pt).
+    body_dense: int = 18
+    footer: int = 14                                 # джерела внизу й номер «n / усього»
+    nav: int = 14                                    # кнопка «☰ Зміст»
+    kicker: int = 18                                 # «НАВЧАЛЬНА ПРЕЗЕНТАЦІЯ»
+    subtitle: int = 24                               # підзаголовок титулу й підсумку
+    hint: int = 16                                   # підказка на слайді змісту
+    provenance: int = 16                             # примітка про походження на підсумку
 
     def scales(self) -> tuple[tuple[int, ...], ...]:
         return tuple(getattr(self, f.name) for f in fields(self) if isinstance(getattr(self, f.name), tuple))
@@ -101,23 +152,21 @@ class Geometry:
     slide_w: float = 13.333
     slide_h: float = 7.5
     template_w: float = 10.0                 # макети шаблону python-pptx намальовано під 4:3
-    margin: float = 0.6
-    gap: float = 0.3
+    margin: float = 0.67                     # SKILL 0.5 на полотні 10 дюймів
+    # Проміжки між блоками — лише два (SKILL 0.3 / 0.5 на полотні 10 дюймів); усередині блоку — inner_gap.
+    gap_s: float = 0.4
+    gap_l: float = 0.67
 
-    # Заголовок: 2 рядки по 36 pt = 2 × 36 × 1.22 / 72 = 1.22 дюйма + поля 0.05 + 0.05.
+    # Заголовок: висота рамки — за його рядками, верх — завжди тут; поле змісту — під ним.
     title_top: float = 0.4
-    title_h: float = 1.35
-    title_lines: int = 2
-    content_top: float = 1.95
+    title_lines: int = 2                     # кегль колоди — найбільший, за якого заголовки в 2 рядки
     content_bottom: float = 6.75
     optical_share: float = 0.35              # частка вільного місця над блоком: оптичний центр поля
     footer_top: float = 6.88
     footer_h: float = 0.4
     number_w: float = 1.0                    # номер «n / усього» праворуч унизу
 
-    nav_w: float = 1.45                      # «☰ Зміст» праворуч угорі
-    nav_h: float = 0.42
-    nav_top: float = 0.45
+    nav_w: float = 1.2                       # «☰ Зміст» у рядку колонтитула, перед номером
 
     # Абзацна модель: інтервал 100 % (рядок = 1.22 кегля), spcBef 0, spcAft, відступи рівнів.
     line_factor: float = 1.22
@@ -130,8 +179,9 @@ class Geometry:
     indent: tuple[float, ...] = (-0.32, -0.3)
 
     corner: float = 0.12                     # радіус заокруглення карток і кнопок
-    circle: float = 0.9                      # коло значка
-    circle_small: float = 0.7                # коло в рядках, картках, плитках, кроках
+    circle: float = 1.2                      # коло значка
+    circle_ladder: tuple[float, ...] = (1.3, 1.1, 0.9)   # рядки, плитки, картки, кроки: від більшого
+    stretch_cap: float = 1.6                 # картку чи плитку розтягуємо не більше ніж у стільки разів
     glyph_ratio: float = 0.55                # гліф займає 55 % кола
 
     # Титул і підсумок (темні).
@@ -139,35 +189,36 @@ class Geometry:
     cover_circle: float = 2.4
     cover_lines: int = 3
     cover_lines_floor: int = 4               # на нижньому кеглі обкладинка має місце на 4 рядки
-    kicker_h: float = 0.4
+    kicker_h: float = 0.45
     block_gap: float = 0.2                   # між рядками тексту обкладинки
     provenance_h: float = 0.7
 
-    # Зміст.
-    button_gap: float = 0.14
-    button_h: float = 0.68
+    # Зміст: кнопки через inner_gap, у кнопці 1–2 рядки.
+    button_h: float = 0.8
     button_pad: float = 0.2
-    contents_icon: float = 0.36
+    contents_icon: float = 0.45
     contents_rows: int = 6                   # більше — друга колонка
 
-    # Тези (bullets): текст ≈ 62 % ширини, поруч — панель зі значком.
-    body_share: float = 0.62
-    panel_circle: float = 1.6
+    # Тези (bullets): текст і велике коло зі значком праворуч, без панелі.
+    panel_circle: float = 2.2
 
     # Рядки, сітка, картки, кроки, плитки, колонки, цитата, вікторина.
-    row_gap: float = 0.35
     card_pad: float = 0.25
     inner_gap: float = 0.15
-    step_circle_v: float = 0.6
-    step_icon: float = 0.45
+    step_circle_v: float = 0.85
+    step_icon: float = 0.6
     chevron_w: float = 0.3
     chevron_h: float = 0.45
-    stat_icon: float = 0.45
-    quote_icon: float = 0.9
-    quiz_icon: float = 0.5
-    quiz_gap: float = 0.25
-    answer_indent: float = 0.7
+    stat_icon: float = 0.7
+    quote_icon: float = 1.2
+    # Коло вікторини — перший щабель драбини: коло, менше за 15 % вікна змісту, метрика
+    # вважає дрібним значком (G4), а слайд вікторини мав би лише такі.
+    quiz_icon: float = 0.9
     chart_share: float = 0.45                # діаграма поруч із таблицею
+    table_row_min: float = 0.5               # висота рядка таблиці: частка поля, у цих межах
+    table_row_max: float = 0.9
+    figure_share: float = 0.45               # рисунок поруч із текстом
+    callout_share: float = 0.4               # колонка великого числа поруч із тезами
     chart_bar_h: float = 0.55                # висота діаграми на один стовпчик, не менше
     chart_gap_width: int = 60                # проміжок між стовпчиками, % їхньої товщини
 
@@ -181,13 +232,59 @@ class Geometry:
         return self.slide_w - 2 * self.margin
 
     @property
-    def content_h(self) -> float:
-        return self.content_bottom - self.content_top
+    def title_w(self) -> float:
+        # «☰ Зміст» — у рядку колонтитула, тож заголовок займає всю ширину (A-17).
+        return self.slide_w - 2 * self.margin
+
+    def line_in(self, size: float) -> float:
+        return self.line_factor * size / 72
+
+    def title_h(self, lines: int, size: float) -> float:
+        """Рамка заголовка: його рядки й поля."""
+        return lines * self.line_in(size) + 2 * self.inset_y
+
+    def content_top(self, lines: int, size: float) -> float:
+        """Верх поля змісту слайда: під заголовком у `lines` рядків, через `gap_s` (AL-P-10)."""
+        return self.title_top + self.title_h(lines, size) + self.gap_s
+
+
+@dataclass(frozen=True, slots=True)
+class Box:
+    """Прямокутник у дюймах: поле, рамка, коробка змісту."""
+
+    left: float
+    top: float
+    width: float
+    height: float
 
     @property
-    def title_w(self) -> float:
-        # Праворуч лишається місце для кнопки «☰ Зміст».
-        return self.slide_w - 2 * self.margin - self.nav_w - self.gap
+    def right(self) -> float:
+        return self.left + self.width
+
+    @property
+    def bottom(self) -> float:
+        return self.top + self.height
+
+
+@dataclass(frozen=True, slots=True)
+class Fill:
+    """Заповнення слайда (заморожено на воротах G0, 2026-12-11).
+
+    `used` — частка «вікна» змісту, яку займає коробка змісту; вікно — як у піксельній
+    метриці: від низу заголовка до `window_bottom` висоти слайда, по ширині без `window_x`
+    з кожного боку. Ріст елементів зупиняється біля `target_median`; слайд нижче
+    `min_slide` — розріджений, і аудит пробує інший макет тієї самої родини.
+    """
+
+    min_slide: float = 0.50
+    target_median: float = 0.63
+    calib_tol: float = 0.10
+    exempt: tuple[str, ...] = ("contents", "sources", "quote")
+    window_x: float = 0.045
+    window_bottom: float = 0.90
+    # Смуга медіани заповнення колоди без еталона (G0-3): не порожніше й не тісніше за колоди Claude.
+    # Спроба компактності не віддаляє від неї медіану розділу (R3-11, ARB-7).
+    band: tuple[float, float] = (0.533, 0.733)
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,6 +293,7 @@ class Theme:
     fonts: Fonts = field(default_factory=Fonts)
     type: TypeScale = field(default_factory=TypeScale)
     geometry: Geometry = field(default_factory=Geometry)
+    fill: Fill = field(default_factory=Fill)
 
 
 THEME = Theme()
@@ -207,11 +305,12 @@ def marker_size(size: int) -> int:
 
 
 def level_size(size: int, level: int | None, theme: Theme = THEME) -> int:
-    """Кегль підпункту — на щабель нижче за пункт у шкалі тексту, не менше 14."""
+    """Кегль підпункту — на щабель нижче за пункт у шкалі тексту, не менше підлоги тексту."""
     if not level:
         return size
+    floor = theme.type.body[-1]
     lower = [s for s in theme.type.body if s < size]
-    return max(min(size, 14), lower[0] if lower else size)
+    return max(min(size, floor), lower[0] if lower else size)
 
 
 def allowed_sizes(theme: Theme = THEME) -> frozenset[int]:
