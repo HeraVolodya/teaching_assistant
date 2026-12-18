@@ -44,7 +44,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
@@ -79,6 +79,9 @@ from app.db.repositories import (
 from app.domain import Assistant, Citation, RetrievalDebug, RetrievedChunk
 from app.export import FORMATS, DocumentRequest, detect_document_request, document_task
 from app.export.store import StoredDocument, session_documents
+
+if TYPE_CHECKING:
+    from app.api.document_fit import Kept
 
 __all__ = ["router"]
 
@@ -279,6 +282,7 @@ async def _chat_stream(
     question: str,
     payload: ChatIn,
 ) -> AsyncIterator[str]:
+    from app.api.document_fit import needs_rewrite, rewrite
     from app.backends.base import LOAD_TIMEOUT_S
     from app.generation.generator import CancelToken, Generator
     from app.generation.prompt_builder import citation_map
@@ -294,8 +298,8 @@ async def _chat_stream(
     tokens_out = 0
     model_id: str | None = None
     had_error = False
-    # (назва, підсумок, зміст без вступу) зібраного файлу
-    built: tuple[str, dict[str, int], str] | None = None
+    # Текст, з якого зібрано файл, і що з нього вийшло: перший або скорочений (`document_fit`).
+    kept: Kept | None = None
 
     def frame(event: str, data: dict[str, Any]) -> str:
         """Кадр іде і в тіло відповіді, і в спільний канал подій."""
@@ -451,10 +455,11 @@ async def _chat_stream(
         if doc_request is not None and not (abstained or had_error or cancel.is_set()):
             # Файл перевіряється ЗБИРАННЯМ, а не лише розбором: зламаний на
             # якомусь абзаці збирач краще побачити зараз, ніж на «Завантажити».
-            built = await asyncio.to_thread(
+            request_ = doc_request
+            first = await asyncio.to_thread(
                 _build_document, doc_request, "".join(text_parts), evidence, search_query
             )
-            if built is None:
+            if first is None:
                 yield frame(CHAT_ERROR, {
                     "messageId": message_id,
                     "errorCode": "DOCUMENT_EMPTY",
@@ -464,7 +469,25 @@ async def _chat_stream(
             else:
                 # В історії — той самий зміст, що у файлі, без вступу на
                 # кшталт «не можу створити файл, але ось структура».
-                text_parts = [built[2]]
+                kept = first
+                text_parts = [first.content]
+                target = doc_request.slides
+                if target is not None and needs_rewrite(first, target):
+                    # Названа кількість слайдів не вміщує текст навіть шрифтом 18 pt: одне
+                    # скорочення моделлю. Прийнято — і файл, і історія з другого тексту.
+                    async with contextlib.aclosing(rewrite(
+                        request, backend=backend, model_id=model_id, config=config, first=first,
+                        target=target, evidence=evidence,
+                        build=lambda text: _build_document(request_, text, evidence, search_query),
+                        cancel=cancel, message_id=message_id, frame=frame,
+                        telemetry=_Telemetry(services.db),
+                    )) as shortened:
+                        async for item in shortened:
+                            if isinstance(item, str):
+                                yield item
+                            else:
+                                kept = item
+                                text_parts = [item.content]
     except Exception as exc:
         log.exception("Помилка під час відповіді")
         yield frame(CHAT_ERROR, {
@@ -474,28 +497,28 @@ async def _chat_stream(
             "hint": "Деталі — у діагностичному пакеті.",
         })
     finally:
-        answer = "".join(text_parts)
-        _persist_answer(
+        # Текст і файл — однією транзакцією й без жодного await перед записом: закрита посеред
+        # скорочення вкладка скасовує цей генератор на найближчому await, а історія й
+        # «Завантажити» мусять описувати той самий текст (R3-2).
+        document = _persist_turn(
             services,
             message_id=message_id,
-            content=answer,
+            content=kept.content if kept is not None else "".join(text_parts),
+            document=kept,
             citation_map=citation_map(evidence) if evidence else {},
             debug=debug,
             abstained=abstained,
             model_id=model_id,
             ttft_ms=ttft_ms,
             tokens_out=tokens_out,
+            started=started,
         )
         _maybe_title(services, session_id, question)
 
-    if built is not None and doc_request is not None:
+    if document is not None:
         # Після запису тексту, не раніше: файл збирається саме з нього, тож
         # кнопка «Завантажити» не може з'явитися раніше за свій зміст.
-        document = await asyncio.to_thread(
-            _save_document, services, message_id, doc_request, built[0], built[1], started=started
-        )
-        if document is not None:
-            yield frame(CHAT_FILE, {"messageId": message_id, "document": document})
+        yield frame(CHAT_FILE, {"messageId": message_id, "document": document})
 
     yield frame(CHAT_DONE, {
         "messageId": message_id,
@@ -555,43 +578,30 @@ def _previous_topic(services: Services, session_id: str, message_id: str) -> str
 
 def _build_document(
     doc_request: DocumentRequest, text: str, evidence: list[RetrievedChunk], fallback_title: str
-) -> tuple[str, dict[str, int], str] | None:
-    """Розібрати й зібрати файл: (назва, підсумок, зміст без вступу) або None,
-    якщо змісту немає."""
+) -> Kept | None:
+    """Розібрати й зібрати файл: зміст без вступу, назва, підсумок — або None, якщо змісту
+    немає. З названою кількістю слайдів — ще й звіт підгонки для скорочення (з того самого
+    збирання) і без службових речень моделі про слайди й матеріали (R4-2): збережений текст і
+    файл — той самий, уже чистий текст."""
+    from app.api.document_fit import Kept
     from app.export import parse_markdown, render_document
     from app.export.outline import strip_preamble
     from app.export.store import sources_from_evidence
 
     content = strip_preamble(text)
+    target = doc_request.slides if doc_request.format == "pptx" else None
+    dropped = 0
+    if target is not None:
+        from app.export.shorten import drop_meta_lines
+
+        content, dropped = drop_meta_lines(content)
     outline = parse_markdown(content, fallback_title=fallback_title)
     if not outline.has_content:
         return None
-    rendered = render_document(outline, doc_request.format, sources_from_evidence(evidence))
-    return outline.title, rendered.stats, content
-
-
-def _save_document(
-    services: Services,
-    message_id: str,
-    doc_request: DocumentRequest,
-    title: str,
-    stats: dict[str, int],
-    *,
-    started: float,
-) -> dict[str, Any] | None:
-    from app.export.store import save_document
-
-    try:
-        with services.db.transaction() as con:
-            stored = save_document(con, message_id, doc_request.format, title, stats)
-    except Exception:
-        log.exception("Не вдалося записати файл відповіді %s", message_id)
-        return None
-    _Telemetry(services.db).event(
-        "document_generated", duration_ms=int((time.perf_counter() - started) * 1000),
-        meta={"format": doc_request.format, **stats},
-    )
-    return stored.payload()
+    sources = sources_from_evidence(evidence)
+    rendered = render_document(outline, doc_request.format, sources, target=target)
+    return Kept(content=content, title=outline.title, format=doc_request.format,
+                stats=rendered.stats, report=rendered.fit, meta_dropped=dropped)
 
 
 @router.get("/messages/{message_id}/file")
@@ -753,30 +763,79 @@ def _persist_answer(
     ttft_ms: int | None,
     tokens_out: int,
 ) -> None:
-    """Дописати повідомлення асистента.
+    """Дописати повідомлення асистента без файлу."""
+    _persist_turn(services, message_id=message_id, content=content, document=None,
+                  citation_map=citation_map, debug=debug, abstained=abstained, model_id=model_id,
+                  ttft_ms=ttft_ms, tokens_out=tokens_out)
 
+
+_UPDATE_ANSWER = (
+    "UPDATE chat_messages SET content=?, citation_map_json=?,"
+    " retrieval_debug_json=?, abstained=?, model_id=?, ttft_ms=?, tokens_out=?"
+    " WHERE id=?"
+)
+
+
+def _persist_turn(
+    services: Services,
+    *,
+    message_id: str,
+    content: str,
+    document: Kept | None,
+    citation_map: dict[str, str],
+    debug: RetrievalDebug | None,
+    abstained: bool,
+    model_id: str | None,
+    ttft_ms: int | None,
+    tokens_out: int,
+    started: float | None = None,
+) -> dict[str, Any] | None:
+    """Дописати повідомлення асистента, а якщо з нього зібрано файл — і рядок файлу, однією
+    транзакцією (R3-2): історія й «Завантажити» завжди описують той самий текст.
+
+    Синхронно: у `finally` чату між скасуванням і записом не має бути жодного await.
     Прямий UPDATE, бо `ChatRepo` вміє лише вставляти: рядок уже створено на
-    початку ходу, щоб `messageId` існував до першого токена.
+    початку ходу, щоб `messageId` існував до першого токена. Не кидає: файл, що не
+    записався, не має коштувати тексту відповіді. Повертає картку файлу для `chat.file`.
     """
+    from app.export.store import save_document
+
+    values = (
+        content,
+        json.dumps(citation_map, ensure_ascii=False),
+        debug.to_json() if debug is not None else None,
+        int(abstained),
+        model_id,
+        ttft_ms,
+        tokens_out,
+        message_id,
+    )
+    stored: StoredDocument | None = None
     try:
         with services.db.transaction() as con:
-            con.execute(
-                "UPDATE chat_messages SET content=?, citation_map_json=?,"
-                " retrieval_debug_json=?, abstained=?, model_id=?, ttft_ms=?, tokens_out=?"
-                " WHERE id=?",
-                (
-                    content,
-                    json.dumps(citation_map, ensure_ascii=False),
-                    debug.to_json() if debug is not None else None,
-                    int(abstained),
-                    model_id,
-                    ttft_ms,
-                    tokens_out,
-                    message_id,
-                ),
-            )
+            con.execute(_UPDATE_ANSWER, values)
+            if document is not None:
+                stored = save_document(con, message_id, document.format, document.title, document.stats)
     except Exception:
         log.exception("Не вдалося зберегти відповідь %s", message_id)
+        if document is None:
+            return None
+        # Без файлу, але з текстом: картка без змісту гірша, ніж зміст без картки.
+        try:
+            with services.db.transaction() as con:
+                con.execute(_UPDATE_ANSWER, values)
+        except Exception:
+            log.exception("Не вдалося зберегти відповідь %s і без файлу", message_id)
+        return None
+    if stored is None or document is None:
+        return None
+    _Telemetry(services.db).event(
+        "document_generated",
+        duration_ms=int((time.perf_counter() - started) * 1000) if started is not None else None,
+        meta={"format": document.format, **document.stats,
+              **({"meta_dropped": document.meta_dropped} if document.meta_dropped else {})},
+    )
+    return stored.payload()
 
 
 def _maybe_title(services: Services, session_id: str, question: str) -> None:

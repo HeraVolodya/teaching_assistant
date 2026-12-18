@@ -16,9 +16,13 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
+from typing import TYPE_CHECKING
 
-from app.export.intent import DocumentFormat
+from app.export.intent import DocumentFormat, SlideTarget
 from app.export.outline import Outline, markers, plain, strip_markers
+
+if TYPE_CHECKING:
+    from app.export.render_pptx import FitReport
 
 __all__ = [
     "EXTENSIONS",
@@ -82,6 +86,8 @@ class RenderedFile:
     # Що вийшло: {"slides": 6} / {"sections": 4} / {"rows": 10}. Для підпису
     # на картці файлу в чаті.
     stats: dict[str, int] = field(default_factory=dict)
+    # Підгонка під названу кількість слайдів (лише pptx із ціллю): тригер скорочення без другого проходу.
+    fit: FitReport | None = None
 
 
 def cited_sources(outline: Outline, sources: Mapping[int, SourceRef]) -> list[SourceRef]:
@@ -108,16 +114,19 @@ def render_document(
     sources: Mapping[int, SourceRef],
     *,
     today: date | None = None,
+    target: SlideTarget | None = None,
 ) -> RenderedFile:
     """Зібрати файл. Форма вмісту (розділи, слайди, таблиця) — уже в самому
-    тексті: модель отримала інструкцію саме під цей формат (`tasks.py`)."""
+    тексті: модель отримала інструкцію саме під цей формат (`tasks.py`).
+    `target` — кількість слайдів, яку назвав викладач (лише pptx)."""
     day = (today or date.today()).strftime("%d.%m.%Y")
     cited = cited_sources(outline, sources)
     note = PROVENANCE.format(day=day)
+    fit = None
     if fmt == "pptx":
         from app.export.render_pptx import render_pptx
 
-        data, stats = render_pptx(outline, sources, cited, day=day)
+        data, stats, fit = render_pptx(outline, sources, cited, day=day, target=target)
     elif fmt == "docx":
         from app.export.render_docx import render_docx
 
@@ -133,4 +142,5 @@ def render_document(
         filename=document_filename(outline.title, fmt),
         media_type=MEDIA_TYPES[fmt],
         stats=stats,
+        fit=fit,
     )

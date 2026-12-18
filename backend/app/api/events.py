@@ -43,6 +43,7 @@ __all__ = [
     "CHAT_ERROR",
     "CHAT_FILE",
     "CHAT_PROGRESS",
+    "CHAT_REWRITE",
     "CHAT_TOKEN",
     "DOC_READY",
     "EVENT_TYPES",
@@ -77,6 +78,9 @@ CHAT_PROGRESS = "chat.progress"
 # Відповідь стала файлом («зроби презентацію …»): {messageId, document:{format,
 # title, filename, stats}}. Байти — окремим GET /api/messages/{id}/file.
 CHAT_FILE = "chat.file"
+# Скорочення тексту під названу кількість слайдів: {messageId, phase: start|done|kept, target,
+# total, text}. Як і CHAT_PROGRESS — лише в тілі /api/chat, не в спільній шині.
+CHAT_REWRITE = "chat.rewrite"
 
 EVENT_TYPES: tuple[str, ...] = (
     JOB_PROGRESS, JOB_FAILED, DOC_READY,

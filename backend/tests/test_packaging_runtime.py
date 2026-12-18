@@ -21,6 +21,7 @@ import shutil
 import subprocess
 import sys
 import tomllib
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
@@ -118,6 +119,13 @@ def test_self_check_імпортує_весь_застосунок() -> None:
     assert inspect.getsource(runtime.self_check).count("SELF_CHECK_CODE") == 1
 
 
+def test_self_check_імпортує_скорочення_під_кількість_слайдів() -> None:
+    """Чат імпортує `document_fit` і `shorten` лише всередині функції: без явного імпорту в
+    самоперевірці зламаний модуль вилізе на першому «зроби на 4 слайди», а не на збірці (SC-PK-13)."""
+    assert re.search(r"\bapp\.api\.document_fit\b", runtime.SELF_CHECK_CODE)
+    assert re.search(r"\bapp\.export\.shorten\b", runtime.SELF_CHECK_CODE)
+
+
 def test_self_check_збірки_з_воркером_запускає_рисунки(monkeypatch: pytest.MonkeyPatch) -> None:
     """Збірка з воркером запускає порожнє завдання `figure_extract`: дитина, що падає на імпорті
     pypdfium2 чи власного модуля, зупиняє збірку. Без воркера pypdfium2 немає — і рядка немає."""
@@ -209,23 +217,50 @@ HEAVY = {"pptx", "PIL", "pypdfium2"}
 
 def _imports(path: Path, *, eager: bool) -> set[str]:
     """Імпортовані модулі файлу. `eager` — лише ті, що виконуються під час імпорту модуля:
-    без тіл функцій і без `if __name__ == "__main__"`."""
+    без тіл функцій, без `if __name__ == "__main__"` і без тіла `if TYPE_CHECKING` (його `else` —
+    виконується, тож рахується)."""
     names: set[str] = set()
 
-    def visit(node: ast.AST) -> None:
-        for child in ast.iter_child_nodes(node):
+    def visit(nodes: Iterable[ast.AST]) -> None:
+        for child in nodes:
             if eager and isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
                 continue
             if eager and isinstance(child, ast.If) and "__main__" in ast.unparse(child.test):
+                continue
+            if eager and isinstance(child, ast.If) and ast.unparse(child.test) == "TYPE_CHECKING":
+                visit(child.orelse)
                 continue
             if isinstance(child, ast.Import):
                 names.update(alias.name for alias in child.names)
             elif isinstance(child, ast.ImportFrom) and child.module and not child.level:
                 names.add(child.module)
-            visit(child)
+            visit(ast.iter_child_nodes(child))
 
-    visit(ast.parse(read(path)))
+    visit(ast.parse(read(path)).body)
     return names
+
+
+def test_пропуск_type_checking_не_ховає_справжнього_імпорту(tmp_path: Path) -> None:
+    """Негативний (R4-4): `if TYPE_CHECKING` пропускається лише тілом; важкий імпорт на рівні модуля,
+    в `else` чи під іншою умовою перевірка й далі бачить."""
+    module = tmp_path / "probe.py"
+    module.write_text(
+        "from typing import TYPE_CHECKING\n"
+        "import pptx\n"
+        "if TYPE_CHECKING:\n"
+        "    import PIL\n"
+        "else:\n"
+        "    import pypdfium2\n"
+        "if TYPE_CHECKING or True:\n"
+        "    import lxml\n"
+        "def later() -> None:\n"
+        "    import docx\n",
+        encoding="utf-8",
+    )
+    eager = _imports(module, eager=True)
+    assert {"pptx", "pypdfium2", "lxml"} <= eager
+    assert not eager & {"PIL", "docx"}
+    assert {"PIL", "docx"} <= _imports(module, eager=False)
 
 
 def _roots(names: set[str]) -> set[str]:
@@ -259,11 +294,22 @@ def test_дочірній_процес_рисунків_без_мережі() ->
     assert _roots(imported) <= set(sys.stdlib_module_names) | {"pypdfium2", "PIL", "blake3"}, imported
 
 
-@pytest.mark.parametrize("name", ["theme", "fit", "layout", "icons", "audit", "figures"])
+@pytest.mark.parametrize("name", ["theme", "fit", "layout", "icons", "audit", "figures", "count", "shorten"])
 def test_модулі_оформлення_без_важких_імпортів_на_рівні_модуля(name: str) -> None:
     eager = _imports(EXPORT_DIR / f"{name}.py", eager=True)
     assert not _roots(eager) & HEAVY, eager
     assert not [m for m in eager if m.startswith("app.ingestion")], eager
+
+
+def test_скорочення_в_чаті_не_тягне_рендерер_на_рівні_модуля() -> None:
+    """`document_fit` імпортує чат; рендерер і збереження — лише всередині функцій (TASK-20261213)."""
+    eager = _imports(BACKEND_DIR / "app" / "api" / "document_fit.py", eager=True)
+    assert not _roots(eager) & HEAVY, eager
+    assert not [m for m in eager if m.startswith(("app.export.render", "app.export.store"))], eager
+    # Чистий модуль скорочення не знає ні моделі, ні рендерера.
+    pure = _imports(EXPORT_DIR / "shorten.py", eager=False)
+    forbidden = ("app.generation", "app.export.render", "app.backends")
+    assert not [m for m in pure if m.startswith(forbidden)], pure
 
 
 # ---------------------------------------------------------------- прибирання

@@ -417,6 +417,14 @@ function LiveTurnView({ turn, onWhy }: { turn: LiveTurn; onWhy: () => void }) {
 
         {turn.error ? <ErrorBanner code={turn.error.code} message={turn.error.message} hint={turn.error.hint} /> : null}
 
+        {turn.notice ? (
+          // Скорочення під названу кількість слайдів (`chat.rewrite`): чому текст зник і що далі.
+          <p role="status" className="mb-2 flex items-center gap-2 text-[0.8125rem] subtle">
+            {turn.notice.busy ? <Spinner className="text-accent" /> : null}
+            <span>{turn.notice.text}</span>
+          </p>
+        ) : null}
+
         {turn.text ? (
           <AnswerText
             text={turn.text}
@@ -489,9 +497,21 @@ const FILE_ICONS: Record<DocumentFormat, typeof FileText> = {
   xlsx: FileSpreadsheet,
 };
 
+/**
+ * Картка з названою кількістю слайдів (TASK-20261213): `total` — усі слайди файлу, `target_hi` —
+ * верхня межа, яку назвав викладач, `note` — чому слайдів стільки. Локальний тип: `api/types.ts`
+ * описує картку без кількості.
+ */
+type CardDocument = MessageDocument & {
+  note?: string;
+  stats: MessageDocument["stats"] & { total?: number; target_hi?: number };
+};
+
 /** «6 слайдів · 3 питання» / «4 розділи» / «10 рядків» — те, що викладач побачить у файлі. */
-function fileSummary(document: MessageDocument): string {
-  const { slides, sections, rows, questions } = document.stats;
+function fileSummary(document: CardDocument): string {
+  const { sections, rows, questions, total, target_hi: targetHi } = document.stats;
+  // З названою кількістю — усі слайди файлу, з титулом: саме їх викладач і рахував.
+  const slides = targetHi && total ? total : document.stats.slides;
   if (document.format === "pptx" && slides) {
     return questions
       ? `${pluralize(slides, SLIDES)} · ${pluralize(questions, QUESTIONS)}`
@@ -508,7 +528,7 @@ function fileSummary(document: MessageDocument): string {
  * Зміст файлу — це рівно текст відповіді над карткою, з тими самими
  * посиланнями: викладач перевіряє його тут, а не після відкриття PowerPoint.
  */
-function DocumentCard({ messageId, document }: { messageId: string; document: MessageDocument }) {
+export function DocumentCard({ messageId, document }: { messageId: string; document: CardDocument }) {
   const { t } = useTranslation();
   const Icon = FILE_ICONS[document.format];
   const summary = fileSummary(document);
@@ -525,6 +545,7 @@ function DocumentCard({ messageId, document }: { messageId: string; document: Me
           {t(`chat.fileKind.${document.format}`)}
           {summary ? ` · ${summary}` : ""}
         </p>
+        {document.note ? <p className="mt-0.5 text-[0.6875rem] subtle">{document.note}</p> : null}
       </div>
       <SaveFileButton messageId={messageId} fallbackName={document.filename} variant="primary">
         <Download size={13} />

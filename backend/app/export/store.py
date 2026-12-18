@@ -17,7 +17,15 @@ from typing import cast
 from app.db.repositories import ChunkRepo, DocumentRepo
 from app.domain import Chunk, ChunkLevel, PageClass, RetrievedChunk
 from app.export import theme
-from app.export.intent import FORMATS, DocumentFormat, detect_document_request
+from app.export.count import counted_total, plural
+from app.export.intent import (
+    FORMATS,
+    MAX_SLIDES,
+    MIN_SLIDES,
+    DocumentFormat,
+    SlideTarget,
+    detect_document_request,
+)
 from app.export.outline import parse_markdown
 from app.export.render import RenderedFile, SourceRef, document_filename, render_document
 
@@ -25,6 +33,7 @@ __all__ = [
     "FormatRequired",
     "MessageNotFound",
     "StoredDocument",
+    "document_note",
     "load_document",
     "previous_topic",
     "render_message",
@@ -32,6 +41,7 @@ __all__ = [
     "session_documents",
     "sources_from_evidence",
     "sources_from_map",
+    "stored_target",
 ]
 
 
@@ -51,13 +61,73 @@ class StoredDocument:
     stats: dict[str, int] = field(default_factory=dict)
 
     def payload(self) -> dict[str, object]:
-        """Те, що бачить UI: картка файлу під відповіддю."""
-        return {
+        """Те, що бачить UI: картка файлу під відповіддю. `note` — лише коли викладач назвав
+        кількість слайдів і є що пояснити: без кількості картка така сама, як була."""
+        out: dict[str, object] = {
             "format": self.format,
             "title": self.title,
             "filename": document_filename(self.title, self.format),
             "stats": dict(self.stats),
         }
+        if note := document_note(self.format, self.stats):
+            out["note"] = note
+        return out
+
+
+def _slides(number: int) -> str:
+    return f"{number} {plural(number, 'слайд', 'слайди', 'слайдів')}"
+
+
+def document_note(fmt: str, stats: dict[str, int]) -> str:
+    """Чому слайдів стільки, скільки є, — з `stats` на момент створення файлу (крок 5)."""
+    high = stats.get("target_hi", 0)
+    if fmt != "pptx" or not high:
+        return ""
+    low = stats.get("target_lo", high)
+    wanted = f"{low}–{high}" if low != high else str(high)
+    total = counted_total(stats)
+    lines: list[str] = []
+    if stats.get("rewritten"):
+        word = plural(high, "слайд", "слайди", "слайдів")
+        lines.append(f"Текст скорочено, щоб уміститися в {wanted} {word}.")
+    reasons: list[str] = []
+    if over := stats.get("over", 0):
+        verb = plural(over, "не вміщується", "не вміщуються", "не вміщуються")
+        reasons.append(f"{over} {plural(over, 'розділ', 'розділи', 'розділів')} {verb} на один слайд "
+                       "навіть шрифтом 18 pt")
+    if extra := stats.get("extra", 0):
+        more = "ще " if reasons else ""
+        reasons.append(f"{more}{extra} {plural(extra, 'розділ', 'розділи', 'розділів')} не вдалося об'єднати "
+                       "з сусідніми")
+    if over_quiz := stats.get("over_quiz", 0):
+        reasons.append(f"питання для самоперевірки займають {_slides(over_quiz + 1)}")
+    if over_sources := stats.get("over_sources", 0):
+        reasons.append(f"список джерел займає {_slides(over_sources + 1)}")
+    if reasons:
+        lines.append(f"Вийшло {_slides(total)} замість {wanted}: {'; '.join(reasons)}.")
+    elif stats.get("short"):
+        lines.append(f"Вийшло {_slides(total)} замість {wanted}: у знайдених матеріалах замало змісту "
+                     "на більше.")
+    if stats.get("quiz_notes"):
+        lines.append("Питання для самоперевірки — у нотатках доповідача останнього слайда змісту.")
+    elif stats.get("quiz_omitted"):
+        lines.append(f"Питань для самоперевірки немає: на {_slides(high)} для них немає місця.")
+    asked = stats.get("asked", high)
+    if asked > MAX_SLIDES:
+        # Ціль, а не результат: вийти може й інше число — його пояснює речення вище (SC-C-7).
+        lines.append(f"Найбільше можна {_slides(MAX_SLIDES)}, тому ціль — {MAX_SLIDES}.")
+    elif asked < MIN_SLIDES:
+        lines.append(f"Найменше — {_slides(MIN_SLIDES)}: титульний і один слайд змісту.")
+    return " ".join(lines)
+
+
+def stored_target(stats: dict[str, int]) -> SlideTarget | None:
+    """Ціль, з якою файл збирали в чаті, — щоб завантаження зібрало ту саму колоду."""
+    high = stats.get("target_hi", 0)
+    if not high:
+        return None
+    low = stats.get("target_lo", high)
+    return SlideTarget(low, high, stats.get("asked", high))
 
 
 def save_document(con: sqlite3.Connection, message_id: str, fmt: DocumentFormat,
@@ -224,4 +294,5 @@ def render_message(con: sqlite3.Connection, message_id: str, fmt: str | None = N
         con, row["session_id"], message_id
     )
     outline = parse_markdown(row["content"], fallback_title=fallback)
-    return render_document(outline, chosen, sources_from_map(con, mapping), today=today)
+    target = stored_target(stored.stats) if stored is not None and stored.format == chosen == "pptx" else None
+    return render_document(outline, chosen, sources_from_map(con, mapping), today=today, target=target)

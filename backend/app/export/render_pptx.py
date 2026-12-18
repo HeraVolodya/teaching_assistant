@@ -34,6 +34,7 @@ PowerPoint бачить назви слайдів (структура, наві�
 from __future__ import annotations
 
 import io
+import itertools
 import logging
 import re
 import statistics
@@ -44,15 +45,17 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 
 from app.export import audit, fit, icons, layout, theme
+from app.export import count as policy
 from app.export.layout import SUB, SlideKind, SlidePlan
 from app.export.outline import MARKER_RE, Outline, markers, plain, runs, strip_markers
 from app.export.theme import THEME, Box, level_size, marker_size
 
 if TYPE_CHECKING:
     from app.export.icons import Icon
+    from app.export.intent import SlideTarget
     from app.export.render import SourceRef
 
-__all__ = ["QUIZ_TITLE", "render_pptx"]
+__all__ = ["QUIZ_TITLE", "FitReport", "SectionFit", "fit_report", "render_pptx"]
 
 log = logging.getLogger(__name__)
 
@@ -72,10 +75,8 @@ QUIZ_TITLE = "Питання для самоперевірки"
 CLOSING_TITLE = "Запитання та обговорення"
 _KICKER = "НАВЧАЛЬНА ПРЕЗЕНТАЦІЯ"
 _CONTENTS_HINT = "У режимі показу (F5) натисніть розділ, щоб перейти до нього."
-_QUIZ_HEADING = re.compile(
-    r"питання\s+для\s+самоперевірки|контрольні\s+питання|перевір(?:те)?\s+себе|самоконтрол",
-    re.IGNORECASE,
-)
+# Одне визначення вікторини з правилом прийняття скорочення (`count.QUIZ_HEADING`, R4-1).
+_QUIZ_HEADING = policy.QUIZ_HEADING
 # «Питання? — Відповідь [n]» або «Питання? Відповідь: …».
 _QA = re.compile(r"^(?P<q>.+?\?)\s*(?:[—–-]+|відповідь\s*:)\s*(?P<a>.+)$", re.IGNORECASE)
 _QA_NO_MARK = re.compile(r"^(?P<q>.+?)\s+[—–]\s+(?P<a>.+)$")
@@ -130,9 +131,12 @@ def render_pptx(
     cited: Sequence[SourceRef],
     *,
     day: str,
-) -> tuple[bytes, dict[str, int]]:
-    data, stats, _ = _render(outline, sources, cited, day=day)
-    return data, stats
+    target: SlideTarget | None = None,
+) -> tuple[bytes, dict[str, int], FitReport | None]:
+    """Колода, її статистика й звіт підгонки під ціль (None без цілі) — той самий, що дав би
+    `fit_report`, але без другого проходу підгонки (SC-C-9)."""
+    data, stats, _, report = _render_deck(outline, sources, cited, day=day, target=target)
+    return data, stats, report
 
 
 def _render(
@@ -141,8 +145,22 @@ def _render(
     cited: Sequence[SourceRef],
     *,
     day: str,
+    target: SlideTarget | None = None,
 ) -> tuple[bytes, dict[str, int], list[audit.Placed]]:
-    """Колода, її статистика й те, що стало на кожному слайді змісту (для аудиту й тестів)."""
+    """Колода, її статистика й те, що стало на кожному слайді змісту (для аудиту й тестів).
+    `target` — кількість слайдів, яку назвав викладач (`_fit_to_target`); без неї — як завжди."""
+    data, stats, placed, _ = _render_deck(outline, sources, cited, day=day, target=target)
+    return data, stats, placed
+
+
+def _render_deck(
+    outline: Outline,
+    sources: Mapping[int, SourceRef],
+    cited: Sequence[SourceRef],
+    *,
+    day: str,
+    target: SlideTarget | None = None,
+) -> tuple[bytes, dict[str, int], list[audit.Placed], FitReport | None]:
     from pptx import Presentation
     from pptx.util import Inches
 
@@ -153,31 +171,44 @@ def _render(
     _widen_layouts(prs)
 
     sections = _plan(outline)
-    # Кегль заголовків — разом із розкладкою: від нього залежить поле кожного слайда (AL-P-10).
-    title_size, laid = _titled_layout(sections)
+    fitted = _fit_to_target(sections, cited, target) if target is not None else None
+    if fitted is None:
+        # Кегль заголовків — разом із розкладкою: від нього залежить поле кожного слайда (AL-P-10).
+        title_size, laid = _titled_layout(sections)
+        with_contents, with_closing, listed = len(sections) >= MIN_SECTIONS_FOR_CONTENTS, True, sections
+        source_lines = [f"**[{s.ordinal}]** {s.full()}" for s in cited]
+    else:
+        title_size, laid, listed = fitted.title_size, fitted.laid, [s for s, _ in fitted.laid]
+        with_contents, with_closing = fitted.contents, fitted.closing
+        source_lines = fitted.source_lines
     laid = _with_figures(laid, sources, title_size)
     parts = [part for _, section_parts in laid for part in section_parts]
-    with_contents = len(sections) >= MIN_SECTIONS_FOR_CONTENTS
-    source_parts = _source_parts([f"**[{s.ordinal}]** {s.full()}" for s in cited], title_size)
-    total = 1 + int(with_contents) + len(parts) + 1 + len(source_parts)
+    source_parts = _source_parts(source_lines, title_size)
+    total = 1 + int(with_contents) + len(parts) + int(with_closing) + len(source_parts)
     deck = _Deck(prs, sources, total=total, title_size=title_size)
 
-    _cover(deck, outline.title, f"За матеріалами бази знань · {day}", sections)
+    cover = _cover(deck, outline.title, f"За матеріалами бази знань · {day}", sections)
+    if not with_closing:
+        # Без підсумку застереження «звірте з джерелами» — у нотатках титулу, а не губиться.
+        cover.notes_slide.notes_text_frame.text = PROVENANCE.format(day=day)
     contents = _contents_slide(deck) if with_contents else None
     deck.contents = contents
 
     first_slide: dict[int, Any] = {}
+    last = parts[-1] if parts else None
     for section, section_parts in laid:
         for part in section_parts:
-            slide = _content_slide(deck, part)
+            extra = fitted.quiz_notes if fitted is not None and part is last else ""
+            slide = _content_slide(deck, part, notes=extra)
             first_slide.setdefault(id(section), slide)
 
-    _closing(deck, outline.title, PROVENANCE.format(day=day))
+    if with_closing:
+        _closing(deck, outline.title, PROVENANCE.format(day=day))
     for part in source_parts:
         _sources_slide(deck, part)
 
     if contents is not None:
-        _fill_contents(deck, contents, [(s.title, first_slide[id(s)]) for s in sections])
+        _fill_contents(deck, contents, [(s.title, first_slide[id(s)]) for s in listed])
     _log_audit(deck.placed)
 
     props = prs.core_properties
@@ -190,7 +221,13 @@ def _render(
     prs.save(buffer)
     questions = sum(len(p.plan.quiz or []) for p in parts)
     stats = {"slides": len(parts), "questions": questions}
-    return buffer.getvalue(), {k: v for k, v in stats.items() if v}, deck.placed
+    if fitted is not None:
+        stats.update(fitted.stats)
+        if fitted.stats.get("total") != total:
+            log.warning("count: «%s» total %s != drawn %d", outline.title, fitted.stats.get("total"), total)
+        stats["total"] = total
+    report = fitted.report if fitted is not None else None
+    return buffer.getvalue(), {k: v for k, v in stats.items() if v}, deck.placed, report
 
 
 def _log_audit(placed: Sequence[audit.Placed]) -> None:
@@ -388,14 +425,16 @@ def _tighter(size: int, *titles: str) -> Box:
     return min((_area(title, size) for title in titles), key=lambda box: box.height)
 
 
-def _titled_layout(sections: list[SlidePlan]) -> tuple[int, list[tuple[SlidePlan, list[_Part]]]]:
+def _titled_layout(sections: list[SlidePlan], attempts: Mapping[int, str] | None = None,
+                   ) -> tuple[int, list[tuple[SlidePlan, list[_Part]]]]:
     """Кегль заголовків колоди й розкладка з ним. Кегль — найбільший, за якого кожен заголовок
     (і його «(продовження)», і службові) вміщується у два рядки цілими словами й зміст не займає
-    більше слайдів, ніж на нижньому кеглі: більший заголовок не має коштувати зайвого слайда."""
+    більше слайдів, ніж на нижньому кеглі: більший заголовок не має коштувати зайвого слайда.
+    `attempts` — спроби компактності розділів під названу кількість слайдів (`_fit_to_target`)."""
     titles = [t for s in sections for t in (s.title, layout.continued_title(s.title))]
     titles += ["Зміст", "Джерела", "Джерела (продовження)"]
     floor = _TYPE.title[-1]
-    floor_laid = _lay_out(sections, floor)
+    floor_laid = _lay_out(sections, floor, attempts)
     count = sum(len(parts) for _, parts in floor_laid)
     for size in _TYPE.title:
         if size == floor:
@@ -403,7 +442,7 @@ def _titled_layout(sections: list[SlidePlan]) -> tuple[int, list[tuple[SlidePlan
         if any(fit.line_count(t, size, _GEO.title_w, bold=True) > _GEO.title_lines
                or not _whole_words([_Line(t, bold=True)], size, _GEO.title_w) for t in titles):
             continue
-        laid = _lay_out(sections, size)
+        laid = _lay_out(sections, size, attempts)
         if sum(len(parts) for _, parts in laid) <= count:
             return size, laid
     return floor, floor_laid
@@ -1021,23 +1060,29 @@ def _fits(kind: SlideKind, plan: SlidePlan, area: Box) -> bool:
 
 
 # ------------------------------------------------------------- поділ колоди
-def _lay_out(sections: list[SlidePlan], title_size: int | None = None) -> list[tuple[SlidePlan, list[_Part]]]:
+def _lay_out(sections: list[SlidePlan], title_size: int | None = None,
+             attempts: Mapping[int, str] | None = None) -> list[tuple[SlidePlan, list[_Part]]]:
     """Макет кожного розділу й поділ на слайди; сусідні слайди — різні.
 
     Розріджений слайд (нижче `Fill.min_slide`) пробує інший макет тієї самої родини
     (R3-1). Якщо той макет зайнятий попереднім слайдом, попередній може раз обмінятися
     з ним (R3-7). Не допомогло — слайд лишається, як є, і аудит позначає його
     `sparse_unavoidable`.
+
+    `attempts` — номер розділу → спроба під названу кількість слайдів (`_attempt_parts`); розділ
+    без спроби — звичайна розкладка.
     """
     if title_size is None:
-        return _titled_layout(sections)[1]
+        return _titled_layout(sections, attempts)[1]
     out: list[tuple[SlidePlan, list[_Part]]] = []
     previous: SlideKind | None = None
     last_plain: SlideKind | None = None
     dense = _Dense(sum(_chars(section) for section in sections))
-    for section in sections:
+    for index, section in enumerate(sections):
         kind = layout.choose(section, previous=previous, last_plain=last_plain)
-        parts = _fit_parts(kind, section, previous, title_size, dense)
+        attempt = attempts.get(index) if attempts else None
+        parts = (_fit_parts(kind, section, previous, title_size, dense) if attempt is None
+                 else _attempt_parts(kind, section, previous, title_size, attempt))
         if theme.AUDIT_RELAYOUT:
             parts = _relayout(parts, previous, title_size)
             swap = _look_back(out, parts, title_size) if parts[0].exhausted else None
@@ -1105,6 +1150,373 @@ def _look_back(out: list[tuple[SlidePlan, list[_Part]]], parts: list[_Part],
             log.debug("audit: look-back «%s» %s→%s, «%s» %s→%s",
                       prev.plan.title, prev.kind, x, part.plan.title, part.kind, k)
             return candidate, _Part(k, part.plan, numbered=part.numbered, relaid=True)
+    return None
+
+
+# -------------------------------------------------- кількість слайдів (TASK-20261213)
+# Спроби компактності розділу під названу кількість (крок 4.3): у такому порядку береться ПЕРША,
+# що зменшує його слайди, — більший кегль, поки він не коштує слайда (SC-P-6).
+_ATTEMPTS: tuple[str, ...] = ("normal", "compact", "dense", "both", "degrade")
+_FORCED: dict[str, tuple[bool, bool]] = {
+    "compact": (True, False), "dense": (False, True), "both": (True, True)}
+_ITEM_KINDS: tuple[SlideKind, ...] = ("bullets", "bullets_r", "steps_v")
+# Злиття розділів (A-6) — лише тези й кроки: таблиця, вікторина, цитата чи число мають свою форму.
+_UNMERGED: frozenset[str] = frozenset({"quote", "stats", "stat_callout", "table", "table_chart", "quiz"})
+_QUIZ_NOTES_HEAD = "Питання для самоперевірки (без окремого слайда):"
+
+
+@dataclass(frozen=True, slots=True)
+class SectionFit:
+    """Розділ змісту в підгонці: слайдів, знаків і скільки знаків уміщує один слайд цього розділу
+    на найщільнішій розкладці (18 pt, проміжок `inner_gap`) — від цього рахує бюджет скорочення."""
+
+    title: str
+    parts: int
+    chars: int
+    one_slide_chars: int
+    table_rows: int = 0          # таблиця: рядків на одному слайді на щільному кеглі; інакше 0
+
+
+@dataclass(frozen=True, slots=True)
+class FitReport:
+    """Підсумок підгонки до названої кількості — без малювання (для скорочення текстом, крок 5a)."""
+
+    total: int
+    target: SlideTarget
+    sections: tuple[SectionFit, ...]
+    extra_sections: int
+    quiz_parts: int
+    written_sections: int = 0    # розділів змісту, як їх написала модель, — до злиття
+    stats: dict[str, int] = field(default_factory=dict)
+
+    @property
+    def over(self) -> int:
+        return self.stats.get("over", 0)
+
+    @property
+    def over_quiz(self) -> int:
+        return self.stats.get("over_quiz", 0)
+
+    @property
+    def counted(self) -> int:
+        """Те, що рахується як N (`count.MODE`): усі слайди файлу чи лише слайди змісту."""
+        if policy.MODE == "total":
+            return self.total
+        return sum(s.parts for s in self.sections) + self.quiz_parts
+
+
+@dataclass(slots=True)
+class _Fitted:
+    title_size: int
+    laid: list[tuple[SlidePlan, list[_Part]]]
+    contents: bool
+    closing: bool
+    source_lines: list[str]
+    quiz_notes: str
+    stats: dict[str, int]
+    report: FitReport
+
+
+def fit_report(outline: Outline, sources: Mapping[int, SourceRef], target: SlideTarget) -> FitReport:
+    """Скільки слайдів вийде під ціль і чому — тим самим кодом, що й колода, без запису pptx."""
+    from app.export.render import cited_sources
+
+    return _fit_to_target(_plan(outline), cited_sources(outline, sources), target).report
+
+
+def _attempt_parts(kind: SlideKind, plan: SlidePlan, previous: SlideKind | None, title_size: int,
+                   attempt: str) -> list[_Part]:
+    """Розділ на слайди однією спробою (`_ATTEMPTS`; «splitN» — рівно N частин, крок 4.7) без
+    бюджету щільного кроку й без перевірки заповнення ARB-7: з названою кількістю діє лише підлога
+    18 pt і проміжки з набору (A-4)."""
+    if kind == "quiz":
+        return _quiz_parts(plan, title_size, compact=attempt != "normal")
+    if kind in ("table", "table_chart"):
+        return _table_parts(plan, kind, title_size, previous=previous,
+                            force_dense=attempt in ("dense", "both", "degrade"))
+    area = _area(plan.title, title_size)
+    kind = layout.degrade(kind, previous=previous, fits=lambda k: _fits(k, plan, area))
+    numbered = plan.ordered or layout.candidates(plan)[0] in ("steps_h", "steps_v")
+    if attempt.startswith("split"):
+        return _split_parts(kind, plan, title_size, numbered, int(attempt.removeprefix("split")))
+    if attempt == "degrade":
+        return _degraded_parts(kind, plan, previous, title_size, numbered)
+    if kind in _ITEM_KINDS:
+        force = _FORCED.get(attempt, (False, False))
+        return _item_parts(kind, plan, title_size, numbered=numbered, force=force)
+    return [_Part(kind, plan, numbered=numbered)]
+
+
+def _degraded_parts(kind: SlideKind, plan: SlidePlan, previous: SlideKind | None, title_size: int,
+                    numbered: bool) -> list[_Part]:
+    """Інший придатний за змістом макет (`layout.candidates`), що дає найменше слайдів на
+    найщільнішій розкладці; нічия — перший за порядком кандидатів."""
+    area = _area(plan.title, title_size)
+    best = (_item_parts(kind, plan, title_size, numbered=numbered, force=(True, True))
+            if kind in _ITEM_KINDS else [_Part(kind, plan, numbered=numbered)])
+    for alternative in layout.candidates(plan):
+        if alternative in ("bullets", "bullets_r"):
+            alternative = layout.bullets_after(previous)
+        if alternative == kind or (alternative == previous and alternative not in ("bullets", "bullets_r")):
+            continue
+        if alternative in _ITEM_KINDS:
+            parts = _item_parts(alternative, plan, title_size, numbered=numbered, force=(True, True))
+        elif _single(alternative, plan, area):
+            parts = [_Part(alternative, plan, numbered=numbered)]
+        else:
+            continue
+        if len(parts) < len(best):
+            best = parts
+    return best
+
+
+def _split_parts(kind: SlideKind, plan: SlidePlan, title_size: int, numbered: bool,
+                 count_: int) -> list[_Part]:
+    """Розділ тез рівно на `count_` частин — цілими одиницями (`_split_units`), найрівніше за вагою
+    (крок 4.7: до нижньої межі кількості). Не вийшло — звичайна розкладка."""
+    if kind not in _ITEM_KINDS:
+        return [_Part(kind, plan, numbered=numbered)]
+    area = _tighter(title_size, plan.title, layout.continued_title(plan.title))
+    weights, capacity = _item_weights(kind, plan.items, area)
+    units, _ = _split_units(plan.items, list(range(len(plan.items))), weights, capacity)
+    chunks = _even_split([sum(weights[i] for i in unit) for unit in units], count_)
+    if chunks is None:
+        return _item_parts(kind, plan, title_size, numbered=numbered)
+    plans = layout.continued(plan, kind, [[i for u in chunk for i in units[u]] for chunk in chunks])
+    size = min(_part_size(kind, part, title_size) for part in plans)
+    return [_Part(kind, part, size=size, numbered=numbered, split=True) for part in plans]
+
+
+def _even_split(weights: Sequence[float], parts: int) -> list[list[int]] | None:
+    """Суміжні групи `weights` рівно на `parts` частин з найменшою найважчою частиною."""
+    n = len(weights)
+    if parts < 1 or n < parts:
+        return None
+    best: tuple[float, list[list[int]]] | None = None
+    for cuts in itertools.combinations(range(1, n), parts - 1):
+        bounds = [0, *cuts, n]
+        groups = [list(range(bounds[i], bounds[i + 1])) for i in range(parts)]
+        heaviest = max(sum(weights[i] for i in group) for group in groups)
+        if best is None or heaviest < best[0] - _EPS:
+            best = (heaviest, groups)
+    return best[1] if best else None
+
+
+def _mergeable(plan: SlidePlan) -> bool:
+    return plan.table is None and plan.quiz is None and layout.candidates(plan)[0] not in _UNMERGED
+
+
+def _merged(first: SlidePlan, second: SlidePlan) -> SlidePlan:
+    """Два розділи на одному слайді (A-6): назва — першого; назва другого — жирний підзаголовок без
+    [n] (маркери переходять у маркери заголовка: колонтитул і нотатки бережуть джерело); нумерація
+    — лише якщо нумеровані обидва, і тоді після підзаголовка починається знову."""
+    head = f"**{plain(strip_markers(second.title))}**"
+    return replace(first, items=[*first.items, head, *second.items], ordered=first.ordered and second.ordered,
+                   title_markers=list(dict.fromkeys([*first.title_markers, *second.title_markers])))
+
+
+def _one_slide_chars(plan: SlidePlan, title_size: int) -> tuple[int, int]:
+    """(знаків на одному слайді, рядків таблиці на одному слайді) на найщільнішій розкладці."""
+    chars = _chars(plan)
+    if plan.table is not None:
+        rows = plan.table[1]
+        parts = _table_parts(plan, "table", title_size, force_dense=True)
+        per_slide = max((len(p.plan.table[1]) for p in parts if p.plan.table is not None), default=len(rows))
+        return (chars * per_slide // max(1, len(rows)), per_slide)
+    if not plan.items:
+        return chars, 0
+    area = _tighter(title_size, plan.title, layout.continued_title(plan.title))
+    weights, capacity = _item_weights("bullets", plan.items, area, _TYPE.body_dense, _GEO.inner_gap)
+    total = sum(weights)
+    # Місткість, а не довжина: розділ, що вміщується, теж показує, скільки ввійшло б (злиття, R3-5).
+    return (int(chars * capacity / total) if total > _EPS else chars), 0
+
+
+def _quiz_notes(quiz: SlidePlan | None, sources: Mapping[int, SourceRef], shown: Sequence[int] = ()) -> str:
+    """Вікторина без слоту — у нотатках останнього слайда змісту (A-5): питання, відповіді й повні
+    назви джерел, на які посилаються питання, крім тих, що вже є в «Джерелах слайда» (`shown`):
+    слайда джерел за малої кількості немає, і [n] з вікторини інакше не розв'язався б (SC-C-2)."""
+    if quiz is None or not quiz.quiz:
+        return ""
+    lines = [_QUIZ_NOTES_HEAD]
+    for number, (question, answer) in enumerate(quiz.quiz, start=1):
+        lines.append(f"{number}. {plain(question)}")
+        if answer:
+            lines.append(f"Відповідь: {plain(answer)}")
+    own = [n for n in _slide_sources(quiz, sources) if n not in shown]
+    if own:
+        lines += ["", "Джерела питань:", *(f"[{n}] {sources[n].full()}" for n in own)]
+    return "\n".join(lines)
+
+
+def _joined_quiz(quizzes: Sequence[SlidePlan]) -> SlidePlan | None:
+    if not quizzes:
+        return None
+    if len(quizzes) == 1:
+        return quizzes[0]
+    first = quizzes[0]
+    return replace(first, quiz=[pair for q in quizzes for pair in (q.quiz or [])],
+                   title_markers=list(dict.fromkeys(n for q in quizzes for n in q.title_markers)))
+
+
+def _fit_to_target(sections: list[SlidePlan], cited: Sequence[SourceRef], target: SlideTarget) -> _Fitted:
+    """Колода під названу кількість слайдів (крок 4): службові слайди за `count.plan_for`; звичайна
+    розкладка; якщо слайдів більше за верхню межу — спроби компактності розділів, найважчий
+    першим, і вікторини; далі злиття зайвих розділів (A-6); вікторина без слоту — у нотатки
+    (A-5); менше за нижню межу — службові слайди й поділ найважчого розділу. Текст не губиться
+    ніколи: що не вмістилося, перевищує ціль із причиною в `stats`. Детерміновано."""
+    mode = policy.MODE
+    plan = policy.plan_for(target)
+    floor = _TYPE.title[-1]
+    content = [s for s in sections if s.quiz is None]
+    quiz = _joined_quiz([s for s in sections if s.quiz is not None])
+    quiz_slot = quiz is not None and plan.quiz
+    source_lines = [f"**[{s.ordinal}]** {s.full()}" for s in cited]
+    services = {"contents": plan.contents, "closing": plan.closing,
+                "sources": plan.sources and bool(source_lines)}
+    attempts: dict[int, str] = {}
+
+    def on_slides() -> list[SlidePlan]:
+        return content + ([quiz] if quiz_slot and quiz is not None else [])
+
+    def counted(laid: list[tuple[SlidePlan, list[_Part]]], size: int) -> int:
+        parts = sum(len(p) for _, p in laid)
+        if mode != "total":
+            return parts
+        sources_n = len(_source_parts(source_lines, size)) if services["sources"] else 0
+        return 1 + int(services["contents"]) + parts + int(services["closing"]) + sources_n
+
+    laid = _lay_out(on_slides(), floor, attempts)
+    # 3. Компактність розділів змісту: проходи, у кожному — найважчий першим, наступна спроба,
+    # що зменшує його слайди; доки слайдів більше за верхню межу й щось зменшується.
+    changed = True
+    while counted(laid, floor) > target.hi and changed:
+        changed = False
+        order = sorted(range(len(content)), key=lambda i: (-len(laid[i][1]), -_chars(content[i]), i))
+        for index in order:
+            if counted(laid, floor) <= target.hi:
+                break
+            current = attempts.get(index, "normal")
+            for attempt in _ATTEMPTS[_ATTEMPTS.index(current) + 1:]:
+                trial = {**attempts, index: attempt}
+                trial_laid = _lay_out(on_slides(), floor, trial)
+                if len(trial_laid[index][1]) < len(laid[index][1]):
+                    attempts, laid, changed = trial, trial_laid, True
+                    break
+    quiz_at = len(content)
+    if quiz_slot and counted(laid, floor) > target.hi and len(laid[quiz_at][1]) > 1:
+        trial = {**attempts, quiz_at: "compact"}
+        trial_laid = _lay_out(on_slides(), floor, trial)
+        if len(trial_laid[quiz_at][1]) < len(laid[quiz_at][1]):
+            attempts, laid = trial, trial_laid
+    # 4. Злиття сусідніх розділів, коли модель написала їх більше, ніж просили (A-6).
+    while counted(laid, floor) > target.hi and len(content) > plan.sections:
+        merged_at = _merge_once(content, attempts, floor)
+        if merged_at is None:
+            break
+        content, attempts = merged_at
+        quiz_at = len(content)
+        laid = _lay_out(on_slides(), floor, attempts)
+    # 7. Менше за нижню межу: службові слайди, яких не було, — лише якщо з ними колода не виходить за
+    # верхню межу (джерел може бути два слайди, SC-C-4), — далі поділ найважчого розділу.
+    if counted(laid, floor) < target.lo:
+        for name in ("sources", "contents", "closing"):
+            now = counted(laid, floor)
+            if now >= target.lo or mode != "total":
+                break
+            if services[name] or (name == "sources" and not source_lines):
+                continue
+            adds = len(_source_parts(source_lines, floor)) if name == "sources" else 1
+            if now + adds <= target.hi:
+                services[name] = True
+        while counted(laid, floor) < target.lo:
+            grown = _split_once(content, laid, attempts, floor)
+            if grown is None:
+                break
+            attempts, laid = grown, _lay_out(on_slides(), floor, grown)
+    # Кегль заголовків — як без кількості, але не ціною слайда під ціль.
+    title_size, final = _titled_layout(on_slides(), attempts)
+    if counted(final, title_size) != counted(laid, floor):
+        title_size, final = floor, laid
+    total = counted(final, title_size)
+    written = sum(1 for s in sections if s.quiz is None)
+    sections_fit = []
+    for section, parts in final[:len(content)]:
+        one_slide, rows = _one_slide_chars(section, title_size)
+        sections_fit.append(SectionFit(section.title, len(parts), _chars(section), one_slide, rows))
+    quiz_parts = len(final[quiz_at][1]) if quiz_slot else 0
+    over_n = total > target.hi
+    source_n = len(_source_parts(source_lines, title_size)) if services["sources"] else 0
+    extra = max(0, len(content) - plan.sections) if over_n else 0
+    stats = {
+        "total": (1 + int(services["contents"]) + sum(len(p) for _, p in final) + int(services["closing"])
+                  + source_n),
+        "target_lo": target.lo,
+        "target_hi": target.hi,
+        "asked": target.asked,
+        "over": sum(1 for f in sections_fit if f.parts > 1) if over_n else 0,
+        "over_quiz": max(0, quiz_parts - 1) if over_n else 0,
+        "over_sources": max(0, source_n - 1) if over_n and mode == "total" else 0,
+        "extra": extra,
+        "quiz_notes": int(quiz is not None and not quiz_slot),
+        # Слоту немає й модель вікторини не написала: картка каже про це, а не мовчить (R4-5).
+        "quiz_omitted": int(quiz is None and not plan.quiz),
+        "short": int(total < target.lo),
+    }
+    stats = {k: v for k, v in stats.items() if v}
+    report = FitReport(total=total, target=target, sections=tuple(sections_fit), extra_sections=extra,
+                       quiz_parts=quiz_parts, written_sections=written, stats=stats)
+    last = final[-1][1][-1].plan if final and final[-1][1] else None
+    shown = _slide_sources(last, {s.ordinal: s for s in cited}) if last is not None else []
+    notes = _quiz_notes(quiz if not quiz_slot else None, {s.ordinal: s for s in cited}, shown)
+    return _Fitted(title_size, final, services["contents"], services["closing"],
+                   source_lines if services["sources"] else [], notes, stats, report)
+
+
+def _merge_once(content: list[SlidePlan], attempts: dict[int, str], title_size: int,
+                ) -> tuple[list[SlidePlan], dict[int, str]] | None:
+    """Одне злиття (A-6): пара сусідніх розділів тез із найменшою сумарною вагою (нічия — раніша),
+    якщо злитий розділ уміщується на один слайд на найщільнішій розкладці й має не більше
+    `MAX_ITEMS` абзаців. Спроба злитого — перша з `_ATTEMPTS`, що дає один слайд."""
+    def weight(plan: SlidePlan) -> float:
+        return sum(_item_weights("bullets", plan.items, _area(plan.title, title_size))[0])
+
+    pairs = sorted((weight(content[i]) + weight(content[i + 1]), i) for i in range(len(content) - 1)
+                   if _mergeable(content[i]) and _mergeable(content[i + 1]))
+    for _, index in pairs:
+        merged = _merged(content[index], content[index + 1])
+        if len(merged.items) > MAX_ITEMS:
+            continue
+        numbered = merged.ordered or layout.candidates(merged)[0] in ("steps_h", "steps_v")
+        if len(_item_parts("bullets", merged, title_size, numbered=numbered, force=(True, True))) != 1:
+            continue
+        joined = [*content[:index], merged, *content[index + 2:]]
+        moved = {(i if i < index else i - 1): a for i, a in attempts.items() if i not in (index, index + 1)}
+        for attempt in _ATTEMPTS[:4]:
+            trial = {**moved, index: attempt} if attempt != "normal" else dict(moved)
+            if len(_lay_out(joined, title_size, trial)[index][1]) == 1:
+                log.debug("count: merged «%s» + «%s» (%s)", content[index].title, content[index + 1].title,
+                          attempt)
+                return joined, trial
+    return None
+
+
+def _split_once(content: list[SlidePlan], laid: list[tuple[SlidePlan, list[_Part]]], attempts: dict[int, str],
+                title_size: int) -> dict[int, str] | None:
+    """До нижньої межі (крок 4.7): найважчий розділ тез — на одну частину більше, якщо кожна
+    частина заповнена не менше `Fill.min_slide`; інакше None (`short`)."""
+    order = sorted(range(len(content)), key=lambda i: (-_chars(content[i]), i))
+    for index in order:
+        parts = laid[index][1]
+        if parts[0].kind not in _ITEM_KINDS or len(content[index].items) <= len(parts):
+            continue
+        trial = {**attempts, index: f"split{len(parts) + 1}"}
+        grown = _lay_out(content + [s for s, _ in laid[len(content):]], title_size, trial)
+        new = grown[index][1]
+        if len(new) == len(parts) + 1 and all(
+                _geometry(p, _area(p.plan.title, title_size)) is not None
+                and _dry_used(p, _area(p.plan.title, title_size)) >= _FILL.min_slide for p in new):
+            return trial
     return None
 
 
@@ -1232,7 +1644,8 @@ _COMPACT_TRIES: tuple[tuple[bool, bool], ...] = ((True, False), (False, True), (
 
 
 def _item_parts(kind: SlideKind, plan: SlidePlan, title_size: int, *, numbered: bool,
-                dense: _Dense | None = None, groups: Sequence[int] | None = None) -> list[_Part]:
+                dense: _Dense | None = None, groups: Sequence[int] | None = None,
+                force: tuple[bool, bool] | None = None) -> list[_Part]:
     """Розділ тез чи кроків на слайди. `groups` — номер запису таблиці кожного пункту: запис
     не ділиться між слайдами, а запис, вищий за слайд, на продовженні починається з повтору
     своєї голови (AL-C-8).
@@ -1241,7 +1654,10 @@ def _item_parts(kind: SlideKind, plan: SlidePlan, title_size: int, *, numbered: 
     щільний кегль `body_dense` (R3-10, у межах бюджету колоди `dense`), потім обидва — лише
     якщо так виходить менше частин. Один кегль і один проміжок на весь розділ (`_section_gap`,
     AL-C-12). Розділ на одному слайді з 1–2 тезами, нижчими за коло поруч, — «твердження»
-    (`_statement`)."""
+    (`_statement`).
+
+    `force` — (проміжок `inner_gap`, щільний кегль) без вибору й без бюджету: спроба під названу
+    кількість слайдів (A-4)."""
     own = _area(plan.title, title_size)
     area = _tighter(title_size, plan.title, layout.continued_title(plan.title))
     items = list(plan.items)
@@ -1274,8 +1690,8 @@ def _item_parts(kind: SlideKind, plan: SlidePlan, title_size: int, *, numbered: 
                       gap=between)
                 for part in plans]
 
-    out = build(False, False)
-    if len(out) > 1:
+    out = build(*force) if force is not None else build(False, False)
+    if len(out) > 1 and force is None:
         for compact, tight_dense in _COMPACT_TRIES:
             if tight_dense and dense is None:
                 continue
@@ -1556,11 +1972,12 @@ def _table_geom(part: _Part, area: Box) -> _Table:
 
 
 def _table_parts(plan: SlidePlan, kind: SlideKind, title_size: int, *, previous: SlideKind | None = None,
-                 dense: _Dense | None = None) -> list[_Part]:
+                 dense: _Dense | None = None, force_dense: bool = False) -> list[_Part]:
     """Таблиця на один слайд на кеглі таблиці; інакше — рядки на слайди, шапка на кожному.
     Щільний крок (R3-11): кегль `body_dense`, якщо так менше слайдів чи вміщується рядок, вищий
     за слайд на нижньому кеглі таблиці, — у бюджеті колоди `dense`. Рядок, вищий за слайд і на
-    ньому, — уся таблиця записами (R3-10)."""
+    ньому, — уся таблиця записами (R3-10). `force_dense` — щільний кегль, щойно так менше слайдів,
+    без бюджету й без перевірки заповнення: спроба під названу кількість слайдів (A-4)."""
     assert plan.table is not None
     header, rows = plan.table
     area = _area(plan.title, title_size)
@@ -1574,7 +1991,8 @@ def _table_parts(plan: SlidePlan, kind: SlideKind, title_size: int, *, previous:
             return [_Part(kind, plan, size=size, widths=widths)]
     if kind == "table_chart":
         # Поруч із діаграмою не вміщується (чи ріже слово) — таблиця сама, на всю ширину.
-        return _table_parts(plan, "table", title_size, previous=previous, dense=dense)
+        return _table_parts(plan, "table", title_size, previous=previous, dense=dense,
+                            force_dense=force_dense)
     room = _tighter(title_size, plan.title, layout.continued_title(plan.title)).height
 
     def build(size: int) -> list[_Part] | None:
@@ -1586,7 +2004,9 @@ def _table_parts(plan: SlidePlan, kind: SlideKind, title_size: int, *, previous:
                 for part in layout.continued(plan, kind, chunks)]
 
     normal = build(_TYPE.table[-1])
-    tight = build(_TYPE.body_dense) if dense is not None else None
+    tight = build(_TYPE.body_dense) if dense is not None or force_dense else None
+    if force_dense and tight is not None and (normal is None or len(tight) < len(normal)):
+        return tight
     if tight is not None and normal is not None and _take(plan, normal, tight, title_size, dense):
         return tight
     if normal is None:
@@ -1753,10 +2173,11 @@ def _quiz_ink_w(plan: SlidePlan, numbers: Sequence[int], sizes: tuple[int, int],
     return min(area.width, indent + max(texts, default=0))
 
 
-def _quiz_parts(plan: SlidePlan, title_size: int) -> list[_Part]:
+def _quiz_parts(plan: SlidePlan, title_size: int, *, compact: bool = False) -> list[_Part]:
     """Поділ вікторини — на нижніх кеглях і найменшому колі; ріст — уже на слайді. Вікторина
     на кількох слайдах пробує проміжок `inner_gap` між питаннями — лише якщо так менше
-    слайдів, а заповнення не далі від смуги (R3-11, ARB-7)."""
+    слайдів, а заповнення не далі від смуги (R3-11, ARB-7). `compact` — проміжок `inner_gap`
+    без вибору: спроба під названу кількість слайдів (A-4)."""
     assert plan.quiz is not None
     own = _area(plan.title, title_size)
     area = _tighter(title_size, plan.title, layout.continued_title(plan.title))
@@ -1768,6 +2189,9 @@ def _quiz_parts(plan: SlidePlan, title_size: int) -> list[_Part]:
         weights = [block + gap for block in blocks]
         return _chunks(weights, own.height + gap, area.height + gap, QUIZ_PER_SLIDE) or [[]]
 
+    if compact:
+        tight = layout.continued(plan, "quiz", split(_GEO.inner_gap))
+        return [_Part("quiz", part, compact=True) for part in tight]
     normal = [_Part("quiz", part) for part in layout.continued(plan, "quiz", split(_GEO.gap_s))]
     if len(normal) > 1:
         tight = [_Part("quiz", part, compact=True)
@@ -1870,12 +2294,12 @@ class _Drawn:
     cut: bool = False            # слово ширше за рядок навіть на нижньому кеглі (AL-C-1)
 
 
-def _content_slide(deck: _Deck, part: _Part) -> Any:
+def _content_slide(deck: _Deck, part: _Part, *, notes: str = "") -> Any:
     slide = deck.slide(1 if part.kind in ("bullets", "bullets_r") else 5)
     area = _set_title(deck, slide, part.plan.title)
     drawn = _DRAW[part.kind](deck, slide, part, area)
     _footer(slide, part.plan, deck.sources)
-    _notes(slide, part.plan, deck.sources)
+    _notes(slide, part.plan, deck.sources, extra=notes)
     if len(drawn.targets) > 1 or (part.kind == "quiz" and drawn.targets):
         _animate(slide, drawn.targets)
     deck.placed.append(audit.Placed(
@@ -2156,8 +2580,9 @@ def _slide_sources(plan: SlidePlan, sources: Mapping[int, SourceRef]) -> list[in
     return [n for n in dict.fromkeys(plan.title_markers + markers(plan.text())) if n in sources]
 
 
-def _notes(slide: Any, plan: SlidePlan, sources: Mapping[int, SourceRef]) -> None:
-    """Нотатки доповідача: відповіді вікторини й повні джерела слайда (A-7)."""
+def _notes(slide: Any, plan: SlidePlan, sources: Mapping[int, SourceRef], *, extra: str = "") -> None:
+    """Нотатки доповідача: відповіді вікторини й повні джерела слайда (A-7); `extra` — вікторина
+    без власного слайда, коли викладач назвав кількість (A-5)."""
     blocks: list[str] = []
     if plan.quiz:
         answers = [f"{plan.start + i}. {plain(a) or '—'}" for i, (_, a) in enumerate(plan.quiz)]
@@ -2165,6 +2590,8 @@ def _notes(slide: Any, plan: SlidePlan, sources: Mapping[int, SourceRef]) -> Non
     used = _slide_sources(plan, sources)
     if used:
         blocks.append("Джерела слайда:\n" + "\n".join(f"[{n}] {sources[n].full()}" for n in used))
+    if extra:
+        blocks.append(extra)
     if blocks:
         slide.notes_slide.notes_text_frame.text = "\n\n".join(blocks)
 

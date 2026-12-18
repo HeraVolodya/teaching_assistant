@@ -14,6 +14,13 @@
  * `request.is_disconnected()` і скасовує генерацію в LM Studio. Без цього
  * «Зупинити» лише ховало б текст, доки модель дописувала б 600 токенів у
  * нікуди, тримаючи GPU зайнятою.
+ *
+ * СКОРОЧЕННЯ ПІД КІЛЬКІСТЬ СЛАЙДІВ (`chat.rewrite`). Якщо текст не вміщується
+ * в названу кількість слайдів навіть шрифтом 18 pt, бекенд один раз просить
+ * модель скоротити його: «start» — бульбашка очищується під новий текст,
+ * «done» — новий текст прийнято, «kept» — лишається перший. Якщо хід
+ * обірвався між «start» і кінцем (Зупинити, збій мережі), на екран
+ * повертається перший текст: саме його бекенд і зберіг разом із файлом.
  */
 
 import { useQueryClient } from "@tanstack/react-query";
@@ -32,6 +39,7 @@ import type {
   DocumentFormat,
   MessageDocument,
 } from "@/api/types";
+import { plural, SLIDES } from "@/lib/format";
 import type { ChatPhase } from "@/lib/stages";
 
 export interface LiveTurn {
@@ -55,6 +63,24 @@ export interface LiveTurn {
   documentFormat: DocumentFormat | null;
   /** Готовий файл (кадр `chat.file`) — картка з кнопкою «Завантажити». */
   document: MessageDocument | null;
+  /** Рядок стану скорочення під кількість слайдів; `busy` — скорочення ще триває. */
+  notice: { text: string; busy: boolean } | null;
+}
+
+/** Кадр `chat.rewrite` (лише в тілі `/api/chat`, не в спільному каналі). */
+interface ChatRewriteEvent {
+  messageId: string;
+  phase: "start" | "done" | "kept";
+  target: number;
+  total: number | null;
+  text: string;
+}
+
+const REWRITE_KEPT = "Скоротити не вдалося — лишаю перший варіант.";
+const REWRITE_STOPPED = "Скорочення зупинено — лишаю перший варіант.";
+
+function rewriteNotice(target: number): string {
+  return `Текст не вміщується на ${target} ${plural(target, SLIDES)} навіть шрифтом 18 pt — скорочую (≈ 25 с)…`;
 }
 
 const EMPTY_TURN: LiveTurn = {
@@ -74,6 +100,7 @@ const EMPTY_TURN: LiveTurn = {
   progress: null,
   documentFormat: null,
   document: null,
+  notice: null,
 };
 
 export interface UseChatResult {
@@ -115,6 +142,9 @@ export function useChat(sessionId: string | undefined): UseChatResult {
 
       const run = async () => {
         let sawToken = false;
+        // Текст, що вже на екрані, і перший текст на час скорочення (null — скорочення немає).
+        let streamed = "";
+        let firstText: string | null = null;
         try {
           for await (const frame of askQuestion({ sessionId, message: trimmed }, abort.signal)) {
             switch (frame.event) {
@@ -169,6 +199,7 @@ export function useChat(sessionId: string | undefined): UseChatResult {
               case "chat.token": {
                 const data = frame.payload as ChatTokenEvent;
                 sawToken = true;
+                streamed += data.delta;
                 setLive((current) =>
                   current
                     ? {
@@ -179,6 +210,27 @@ export function useChat(sessionId: string | undefined): UseChatResult {
                       }
                     : current,
                 );
+                break;
+              }
+              case "chat.rewrite": {
+                const data = frame.payload as ChatRewriteEvent;
+                if (data.phase === "start") {
+                  firstText = streamed;
+                  streamed = "";
+                } else {
+                  firstText = null;
+                  if (data.phase === "kept") streamed = data.text;
+                }
+                setLive((current) => {
+                  if (!current) return current;
+                  if (data.phase === "start") {
+                    return { ...current, text: "", notice: { text: rewriteNotice(data.target), busy: true } };
+                  }
+                  if (data.phase === "kept") {
+                    return { ...current, text: data.text, notice: { text: REWRITE_KEPT, busy: false } };
+                  }
+                  return { ...current, notice: null };
+                });
                 break;
               }
               case "chat.citations": {
@@ -256,6 +308,13 @@ export function useChat(sessionId: string | undefined): UseChatResult {
             );
           }
         } finally {
+          if (firstText !== null) {
+            // Обрив посеред скорочення: бекенд зберіг перший текст — його й показуємо.
+            const restored = firstText;
+            setLive((current) =>
+              current ? { ...current, text: restored, notice: { text: REWRITE_STOPPED, busy: false } } : current,
+            );
+          }
           if (controller.current === abort) controller.current = null;
           // Історія перечитується лише ПІСЛЯ ходу: бекенд створює порожній
           // рядок відповіді ще до генерації, і оновлення посеред стріму

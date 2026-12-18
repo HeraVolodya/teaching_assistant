@@ -369,8 +369,10 @@ SELF_CHECK_CODE = (
     # відсутня бібліотека вилізла б лише на першому «зроби презентацію».
     # xlrd — те саме для першої завантаженої таблиці .xls. PIL і самоперевірка
     # значків — те саме для оформлення слайдів: каталог, маски й таблиця ширин
-    # шрифту мусять доїхати в рантайм разом із пакетом.
+    # шрифту мусять доїхати в рантайм разом із пакетом. document_fit і shorten (скорочення під
+    # кількість слайдів) чат імпортує ліниво — їх теж явно (SC-PK-13).
     "import sys, uvicorn, app.main, docx, pptx, openpyxl, xlrd, PIL; from app import config; "
+    "import app.api.document_fit, app.export.shorten; "
     "from app.export import icons; assert icons.self_check() > 50; "
     f"expected = {SMOKE_ENDPOINTS!r}; "
     "paths = app.main.app.openapi()['paths']; "
