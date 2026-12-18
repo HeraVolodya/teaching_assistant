@@ -79,6 +79,18 @@ def test_висота_рамки_дорівнює_формулі_з_відсту
     assert fit.block_height_in(paragraphs, size, width, space_after_pt=after) == pytest.approx(expected)
 
 
+def test_абзац_може_мати_власну_жирність() -> None:
+    """Підзаголовок серед звичайних тез міряється жирним, решта — ні."""
+    text = "Обов'язки старшого офіцера батареї під час заняття вогневої позиції"
+    width, size = 4.0, 18
+    regular = fit.block_height_in([(text, None)], size, width, space_after_pt=0)
+    bold = fit.block_height_in([(text, None)], size, width, bold=True, space_after_pt=0)
+    assert fit.block_height_in([(text, None, True)], size, width, space_after_pt=0) == pytest.approx(bold)
+    assert fit.block_height_in([(text, None, False)], size, width, bold=True,
+                               space_after_pt=0) == pytest.approx(regular)
+    assert bold >= regular
+
+
 def test_абзац_без_маркера_не_втрачає_ширину_на_відступ() -> None:
     """AL-P-18: заголовки, картки, вікторина — без marL, тож і вимірюються без нього."""
     assert fit.usable_width_in(5.0, None) > fit.usable_width_in(5.0, 0) > fit.usable_width_in(5.0, 1)

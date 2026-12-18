@@ -110,6 +110,7 @@ class Geometry:
     title_lines: int = 2
     content_top: float = 1.95
     content_bottom: float = 6.75
+    optical_share: float = 0.35              # частка вільного місця над блоком: оптичний центр поля
     footer_top: float = 6.88
     footer_h: float = 0.4
     number_w: float = 1.0                    # номер «n / усього» праворуч унизу
@@ -167,6 +168,8 @@ class Geometry:
     quiz_gap: float = 0.25
     answer_indent: float = 0.7
     chart_share: float = 0.45                # діаграма поруч із таблицею
+    chart_bar_h: float = 0.55                # висота діаграми на один стовпчик, не менше
+    chart_gap_width: int = 60                # проміжок між стовпчиками, % їхньої товщини
 
     cell_inset_x: float = 0.1                # поля комірки таблиці (типові в PowerPoint)
     cell_inset_y: float = 0.05

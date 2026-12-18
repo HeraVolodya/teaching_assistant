@@ -27,6 +27,7 @@ from importlib import resources
 from app.export.theme import THEME, level_size
 
 __all__ = [
+    "Paragraph",
     "balanced_chunks",
     "block_height_in",
     "fit_size",
@@ -39,7 +40,7 @@ __all__ = [
 
 # Пробіли, на яких PowerPoint переносить рядок. Нерозривні (U+00A0, U+202F,
 # U+2007) — частина слова: «15 км» не розривається.
-_BREAK = re.compile(r"[ \t -  -​]+")
+_BREAK = re.compile("[ \t\u2000-\u2006\u2008-\u200b]+")
 _EPS = 1e-9
 
 
@@ -128,29 +129,42 @@ def paragraph_height_in(text: str, size: float, frame_width_in: float, *, level:
     return lines * _line_in(size) + space_after_pt / 72
 
 
-def block_height_in(paragraphs: Sequence[tuple[str, int | None]], size: float, frame_width_in: float, *,
+# Абзац рамки: (текст, рівень) або (текст, рівень, жирний) — підзаголовок чи
+# термін серед звичайних абзаців. `level=None` — абзац без маркера.
+Paragraph = tuple[str, int | None] | tuple[str, int | None, bool]
+
+
+def _unpack(paragraph: Paragraph, bold: bool) -> tuple[str, int | None, bool]:
+    if len(paragraph) == 3:
+        return paragraph[0], paragraph[1], paragraph[2]
+    return paragraph[0], paragraph[1], bold
+
+
+def block_height_in(paragraphs: Sequence[Paragraph], size: float, frame_width_in: float, *,
                     bold: bool = False, space_after_pt: float) -> float:
-    """Висота рамки з абзацами (текст, рівень): сума абзаців без spcAft останнього плюс поля.
+    """Висота рамки з абзацами: сума абзаців без spcAft останнього плюс поля.
 
     Підпункт (рівень 1) — на щабель шкали тексту нижче, не менше 14 pt.
     """
     if not paragraphs:
         return 2 * THEME.geometry.inset_y
-    total = sum(
-        paragraph_height_in(text, level_size(int(size), level), frame_width_in, level=level, bold=bold,
-                            space_after_pt=space_after_pt)
-        for text, level in paragraphs
-    )
+    total = 0.0
+    for paragraph in paragraphs:
+        text, level, is_bold = _unpack(paragraph, bold)
+        total += paragraph_height_in(text, level_size(int(size), level), frame_width_in, level=level,
+                                     bold=is_bold, space_after_pt=space_after_pt)
     return total - space_after_pt / 72 + 2 * THEME.geometry.inset_y
 
 
-def _block_lines(paragraphs: Sequence[tuple[str, int | None]], size: float, frame_width_in: float,
-                 bold: bool) -> int:
-    return sum(line_count(text, level_size(int(size), level), frame_width_in, level=level, bold=bold)
-               for text, level in paragraphs)
+def _block_lines(paragraphs: Sequence[Paragraph], size: float, frame_width_in: float, bold: bool) -> int:
+    count = 0
+    for paragraph in paragraphs:
+        text, level, is_bold = _unpack(paragraph, bold)
+        count += line_count(text, level_size(int(size), level), frame_width_in, level=level, bold=is_bold)
+    return count
 
 
-def fit_size(paragraphs: Sequence[tuple[str, int | None]], scale: Sequence[int], frame_width_in: float,
+def fit_size(paragraphs: Sequence[Paragraph], scale: Sequence[int], frame_width_in: float,
              frame_height_in: float, *, bold: bool = False, max_lines: int | None = None,
              space_after_pt: float) -> int | None:
     """Найбільший кегль шкали, за якого текст уміщується в рамку; None — не вміщується й на підлозі."""
