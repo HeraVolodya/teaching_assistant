@@ -38,6 +38,7 @@ __all__ = [
     "DocumentOut",
     "DownloadIn",
     "FeedbackIn",
+    "LoadModelIn",
     "MessageOut",
     "PageOut",
     "PromptPreviewOut",
@@ -204,6 +205,12 @@ class FeedbackIn(ApiModel):
 
 
 class DownloadIn(ApiModel):
+    model: str = Field(min_length=1)
+    # Лише разом із посиланням на HuggingFace; для ключа реєстру береться з нього.
+    quantization: str | None = None
+
+
+class LoadModelIn(ApiModel):
     model: str = Field(min_length=1)
 
 

@@ -18,15 +18,17 @@
  * попросити викладача по телефону «клацніть п'ять разів на номері версії».
  */
 
-import { Download, Monitor, Moon, Sun, TriangleAlert } from "lucide-react";
+import { Download, ListChecks, Monitor, Moon, Sun, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import { useTranslation } from "react-i18next";
+import { Link } from "react-router-dom";
 
 import { fetchDiagnosticsBundle } from "@/api/endpoints";
 import { apiMode } from "@/api/client";
+import { OfflineChecklist } from "@/components/OfflineChecklist";
 import { Button } from "@/components/ui/Button";
 import { Badge, Banner, Field, RadioCards, Range, Section, Toggle } from "@/components/ui/Primitives";
-import { useHealth } from "@/hooks/queries";
+import { useHealth, useSetupStatus } from "@/hooks/queries";
 import { cn } from "@/lib/cn";
 import { formatBytes, formatDuration } from "@/lib/format";
 import { useUi, type Theme } from "@/lib/store";
@@ -35,6 +37,7 @@ import { SUPPORTED_LANGUAGES, type Language } from "@/i18n";
 export function SettingsScreen() {
   const { t } = useTranslation();
   const { data: health } = useHealth();
+  const { data: setup } = useSetupStatus();
   const ui = useUi();
   const [downloading, setDownloading] = useState(false);
   const [includeTitles, setIncludeTitles] = useState(false);
@@ -63,6 +66,27 @@ export function SettingsScreen() {
     <div className="scroll-thin min-h-0 flex-1 overflow-y-auto px-4 py-6 sm:px-6">
       <div className="mx-auto max-w-2xl space-y-4">
         <h1 className="text-[1.25rem] font-semibold tracking-tight">{t("settings.title")}</h1>
+
+        {/*
+          Першим, бо саме сюди приходять із повідомленням «бракує файлів
+          моделей»: майстер показується сам лише на першому запуску, а машина
+          могла пройти його ще без інтернету.
+        */}
+        <Section
+          title={t("settings.setupTitle")}
+          description={t("settings.setupHint")}
+          action={
+            <Link
+              to="/setup?step=3"
+              className="inline-flex min-h-[1.75rem] items-center justify-center gap-1.5 rounded-lg border border-line bg-raised px-2.5 text-[0.8125rem] font-medium text-ink transition hover:bg-bg"
+            >
+              <ListChecks size={14} />
+              {t("settings.openWizard")}
+            </Link>
+          }
+        >
+          <OfflineChecklist setup={setup} />
+        </Section>
 
         <Section title={t("settings.appearance")}>
           <div className="space-y-4">

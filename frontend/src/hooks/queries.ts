@@ -23,6 +23,7 @@ import type {
   DocumentPreview,
   HealthStatus,
   IngestMode,
+  ModelFilesStatus,
   PageDto,
   PromptPreview,
   SetupStatus,
@@ -41,8 +42,35 @@ export function useHealth(): UseQueryResult<HealthStatus> {
   });
 }
 
-export function useSetupStatus(enabled = true): UseQueryResult<SetupStatus> {
-  return useQuery({ queryKey: ["setup"], queryFn: api.setupStatus, enabled, staleTime: 5_000 });
+/**
+ * `refetchInterval` — для кроку LM Studio: поки викладач встановлює чи
+ * запускає його, майстер помічає це сам, без кнопки «Перевірити».
+ */
+export function useSetupStatus(
+  enabled = true,
+  refetchInterval: number | false = false,
+): UseQueryResult<SetupStatus> {
+  return useQuery({
+    queryKey: ["setup"],
+    queryFn: api.setupStatus,
+    enabled,
+    staleTime: 5_000,
+    refetchInterval,
+  });
+}
+
+/**
+ * Файли моделей окремо від `/setup/status`: поки йде завантаження, опитуємо
+ * щосекунди — а повний статус щоразу запускав би пробу заліза (nvidia-smi).
+ * Ключ під `["setup"]`, тож інвалідація статусу оновлює й цей запит.
+ */
+export function useModelFiles(enabled = true): UseQueryResult<ModelFilesStatus> {
+  return useQuery({
+    queryKey: ["setup", "model-files"],
+    queryFn: api.modelFilesStatus,
+    enabled,
+    refetchInterval: (query) => (query.state.data?.download.state === "running" ? 1_000 : false),
+  });
 }
 
 export function useAssistants(): UseQueryResult<Assistant[]> {

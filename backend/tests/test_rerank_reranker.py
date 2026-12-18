@@ -81,7 +81,8 @@ def test_missing_weights_message_points_at_the_stub_mode(tmp_path: Path) -> None
     with pytest.raises(FileNotFoundError) as info:
         rr.OnnxReranker(rr.get(), model_dir=tmp_path)
     assert "ASISTENT_STUB=1" in str(info.value)
-    assert "не завантажує моделі з мережі" in str(info.value)
+    assert "моделей з мережі не завантажує" in str(info.value)
+    assert "майстрі налаштування" in str(info.value)
 
 
 def test_stub_satisfies_the_protocol(stub: rr.Reranker) -> None:

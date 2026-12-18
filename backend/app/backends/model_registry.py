@@ -40,12 +40,14 @@ from app.backends.hardware_probe import (
 __all__ = [
     "APPLE_LADDER",
     "DEFAULT_MODEL_KEY",
+    "HF_MODEL_URL",
     "LADDER",
     "REGISTRY",
     "GenerationPlan",
     "LadderRung",
     "ModelSpec",
     "SamplingDefaults",
+    "download_source",
     "get",
     "plan_generation",
     "recommend_model",
@@ -115,7 +117,11 @@ REGISTRY: dict[str, ModelSpec] = {
         quant="q4_0",
         file_bytes=int(4.0 * GIB),
         n_layers=35, n_kv_heads=4, head_dim=256,
-        gguf_repo="google/gemma-4-E4B-it-qat-GGUF",
+        # Репозиторію `google/gemma-4-E4B-it-qat-GGUF` НЕ ІСНУЄ (HF віддає 401),
+        # тож кнопка «Завантажити» на машині без відеокарти падала завжди.
+        # Збірка LM Studio: стандартні імена файлів, і `quantization: "Q4_0"`
+        # у /api/v1/models/download LM Studio розпізнає (перевірено живим запитом).
+        gguf_repo="lmstudio-community/gemma-4-E4B-it-QAT-GGUF",
         swa_window=512, global_every=5,
         max_context=32768,
         arch_verified=False,
@@ -133,7 +139,7 @@ REGISTRY: dict[str, ModelSpec] = {
         n_layers=48, n_kv_heads=8, head_dim=256,
         swa_window=1024, global_every=6,
         gguf_repo="INSAIT-Institute/MamayLM-Gemma-3-12B-IT-v2.0-GGUF",
-        gguf_file="MamayLM-Gemma-3-12B-IT-v2.0.Q4_K_M.gguf",
+        gguf_file="MamayLM-Gemma-3-12B-IT-v2.0-Q4_K_M.gguf",
         max_context=32768,
         notes="Дефолт. Найкраща українська серед моделей, що вміщаються у 12 ГіБ: "
               "ELO 1503.1 при 1.6 русизму на 1000 слів.",
@@ -147,7 +153,7 @@ REGISTRY: dict[str, ModelSpec] = {
         n_layers=48, n_kv_heads=8, head_dim=256,
         swa_window=1024, global_every=6,
         gguf_repo="INSAIT-Institute/MamayLM-Gemma-3-12B-IT-v2.0-GGUF",
-        gguf_file="MamayLM-Gemma-3-12B-IT-v2.0.Q8_0.gguf",
+        gguf_file="MamayLM-Gemma-3-12B-IT-v2.0-Q8_0.gguf",
         max_context=32768,
         notes="Q8 на 12B майже напевно кращий за Q3 на 27B — не гнатись за "
               "кількістю параметрів у низькі кванти.",
@@ -160,7 +166,9 @@ REGISTRY: dict[str, ModelSpec] = {
         file_bytes=int(16.5 * GIB),
         n_layers=62, n_kv_heads=16, head_dim=128,
         swa_window=1024, global_every=6,
-        gguf_repo="INSAIT-Institute/MamayLM-Gemma-3-27B-v2.0-GGUF",
+        # З «-IT-» у назві: без нього репозиторію не існує. Сама збірка є
+        # (Q4_K_M 15.4 ГіБ), але архітектурні параметри нижче не звірені.
+        gguf_repo="INSAIT-Institute/MamayLM-Gemma-3-27B-IT-v2.0-GGUF",
         max_context=32768,
         availability="unconfirmed",   # GGUF-збірку НЕ підтверджено — перевірити перед показом
         arch_verified=False,
@@ -175,7 +183,7 @@ REGISTRY: dict[str, ModelSpec] = {
         file_bytes=int(18.5 * GIB),
         n_layers=62, n_kv_heads=16, head_dim=128,
         swa_window=1024, global_every=6,
-        gguf_repo="google/gemma-4-31b-it-qat-GGUF",
+        gguf_repo="lmstudio-community/gemma-4-31B-it-QAT-GGUF",
         max_context=32768,
         arch_verified=False,
         notes="Найвищий виміряний ELO серед відкритих ваг на українській — 1582.9.",
@@ -268,6 +276,26 @@ class GenerationPlan:
     def describe(self) -> str:
         return (f"{self.spec.title}, контекст {self.n_ctx}, "
                 f"GPU {self.gpu_offload:.0%}. {self.estimate.describe()}")
+
+
+HF_MODEL_URL = "https://huggingface.co"
+
+
+def download_source(spec: ModelSpec) -> tuple[str, str | None]:
+    """Що передати в `POST /api/v1/models/download`: посилання і квантизацію.
+
+    ПОВНЕ посилання, а не `org/repo`: голий ідентифікатор LM Studio трактує як
+    ключ СВОГО каталогу, де цих репозиторіїв немає. Квантизацію LM Studio
+    приймає лише разом із посиланням і звіряє з іменами файлів у верхньому
+    регістрі («Q4_K_M», «Q4_0»).
+    """
+    if spec.engine == "mlx":
+        if not spec.mlx_repo:
+            raise ValueError(f"{spec.key}: немає mlx_repo")
+        return f"{HF_MODEL_URL}/{spec.mlx_repo}", None
+    if not spec.gguf_repo:
+        raise ValueError(f"{spec.key}: немає gguf_repo")
+    return f"{HF_MODEL_URL}/{spec.gguf_repo}", spec.quant.upper()
 
 
 def get(key: str) -> ModelSpec:

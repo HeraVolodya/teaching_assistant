@@ -110,6 +110,23 @@ async function mountAt(path: string): Promise<string> {
   return document.body.textContent ?? "";
 }
 
+/** Натиснути кнопку за підписом і дати запитам відпрацювати. */
+async function click(label: string): Promise<string> {
+  const button = [...document.querySelectorAll("button")].find((candidate) =>
+    candidate.textContent?.includes(label),
+  );
+  expect(button, `кнопка «${label}»`).toBeTruthy();
+  await act(async () => {
+    (button as HTMLButtonElement).click();
+  });
+  for (let round = 0; round < 4; round += 1) {
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+    });
+  }
+  return document.body.textContent ?? "";
+}
+
 describe("димовий рендер екранів", () => {
   it("список асистентів показує картки з демонстраційного корпусу", async () => {
     const text = await mountAt("/");
@@ -163,10 +180,35 @@ describe("димовий рендер екранів", () => {
     expect(text).toContain("Версія");
   });
 
+  it("налаштування ведуть у майстер і показують готовність до роботи без інтернету", async () => {
+    // Машина, що вже бачила майстер, сама в нього не потрапить — вхід тут.
+    const text = await mountAt("/settings");
+    expect(text).toContain("Перше налаштування");
+    expect(text).toContain("Майстер налаштування");
+    expect(text).toContain("Пробний документ оброблено");
+    expect(document.querySelector('a[href="/setup?step=3"]')).not.toBeNull();
+  });
+
   it("майстер першого запуску проходиться без падінь", async () => {
     const text = await mountAt("/setup");
     expect(text).toContain("Перший запуск");
     expect(text).toContain("Мова інтерфейсу");
+  });
+
+  it("майстер з кроку файлів доходить до перевірки «можна вимикати інтернет»", async () => {
+    let text = await mountAt("/setup?step=3");
+    expect(text).toContain("Файли моделей");
+    expect(text).toContain("Усі файли на місці");
+
+    text = await click("Далі");
+    expect(text).toContain("Мовна модель");
+    expect(text).toContain("LM Studio встановлено, сервер вимкнено");
+
+    text = await click("Далі");
+    expect(text).toContain("Готовність до роботи без інтернету");
+    expect(text).toContain("Пробний документ оброблено");
+    // Мовна модель у демо не піднята — вимикати інтернет ще рано.
+    expect(text).toContain("Інтернет поки не вимикайте");
   });
 
   it("невідомий маршрут веде на головну, а не в порожній екран", async () => {

@@ -434,8 +434,9 @@ class OnnxReranker:
         if not path.is_file():
             raise FileNotFoundError(
                 f"Не знайдено tokenizer.json для реранкера {self._model.id} у {self._dir}. "
-                "Асистент не завантажує моделі з мережі: скопіюйте файли з інсталяційного "
-                "носія або запустіть у режимі заглушки (ASISTENT_STUB=1)."
+                "Під час роботи Асистент моделей з мережі не завантажує: завантажте їх у "
+                "майстрі налаштування або скопіюйте з інсталяційного носія. Без моделей — "
+                "режим заглушки (ASISTENT_STUB=1)."
             )
         tok = Tokenizer.from_file(str(path))
         tok.no_truncation()

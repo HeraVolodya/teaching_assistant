@@ -26,6 +26,9 @@ import type {
   ChatSession,
   DocumentDto,
   HealthStatus,
+  LmStudioHealth,
+  ModelFilesDownload,
+  ModelFilesStatus,
   PageDto,
   PlaygroundResult,
   PromptPreview,
@@ -52,6 +55,10 @@ interface DemoState {
   messages: ChatMessage[];
   nextEventId: number;
   lmstudioRunning: boolean;
+  /** Ключ піднятої моделі; null — сервер працює, але пам'ять порожня. */
+  llmLoaded: string | null;
+  modelFilesPresent: boolean;
+  modelFilesDownload: ModelFilesDownload;
 }
 
 const state: DemoState = {
@@ -61,7 +68,59 @@ const state: DemoState = {
   messages: [],
   nextEventId: 1,
   lmstudioRunning: false,
+  llmLoaded: null,
+  modelFilesPresent: true,
+  modelFilesDownload: {
+    state: "idle",
+    phase: null,
+    doneBytes: 0,
+    totalBytes: null,
+    file: null,
+    message: "",
+    startedAt: null,
+    finishedAt: null,
+  },
 };
+
+const DEMO_MODEL_FILES_BYTES = 2_979_000_000;
+
+/** Стан LM Studio однаковий для /health і /setup/status — як на бекенді. */
+function demoLmStudio(offDetail: string): LmStudioHealth {
+  const running = state.lmstudioRunning;
+  return {
+    ok: running,
+    chatReady: running && Boolean(state.llmLoaded),
+    apiVersion: running ? "v1" : "none",
+    detail: !running ? offDetail : state.llmLoaded ? "" : "Мовна модель не піднята в пам'ять.",
+    models:
+      running && state.llmLoaded
+        ? [
+            {
+              key: state.llmLoaded,
+              loaded: true,
+              kind: "llm",
+              engine: "llama.cpp",
+              maxContext: 32768,
+              loadedContext: 16384,
+              quantization: "Q4_K_M",
+              sizeBytes: 7_800_000_000,
+            },
+          ]
+        : [],
+  };
+}
+
+function demoModelFiles(): ModelFilesStatus {
+  const present = state.modelFilesPresent;
+  return {
+    embeddings: { id: "Qwen/Qwen3-Embedding-0.6B", dim: 1024, dir: "(демо)", present },
+    rerank: { id: "Qwen3-Reranker-0.6B", dir: "(демо)", present },
+    docling: { dir: "(демо)", present },
+    dir: "(демо)",
+    missingBytes: present ? 0 : DEMO_MODEL_FILES_BYTES,
+    download: { ...state.modelFilesDownload },
+  };
+}
 
 type Listener = (event: { id: number; type: string; data: unknown }) => void;
 const listeners = new Set<Listener>();
@@ -226,26 +285,7 @@ route("GET", /^\/health$/, () => {
     python: "—",
     platform: "демонстраційний режим",
     database: { ok: true, detail: "", schemaVersion: 1, path: "(пам'ять)" },
-    lmstudio: {
-      ok: state.lmstudioRunning,
-      chatReady: state.lmstudioRunning,
-      apiVersion: state.lmstudioRunning ? "v1" : "none",
-      detail: state.lmstudioRunning ? "" : "Демонстраційний режим: мовної моделі немає.",
-      models: state.lmstudioRunning
-        ? [
-            {
-              key: "google/gemma-3-12b",
-              loaded: true,
-              kind: "llm",
-              engine: "llama.cpp",
-              maxContext: 32768,
-              loadedContext: 16384,
-              quantization: "Q4_K_M",
-              sizeBytes: 7_800_000_000,
-            },
-          ]
-        : [],
-    },
+    lmstudio: demoLmStudio("Демонстраційний режим: мовної моделі немає."),
     worker: { mode: "demo", running: 1 },
     jobs: {
       active: state.documents.filter((d) => d.job?.state === "RUNNING").length,
@@ -281,18 +321,16 @@ route("GET", /^\/setup\/status$/, () => {
       archVerified: true,
     },
     lmstudio: {
-      ok: state.lmstudioRunning,
-      chatReady: state.lmstudioRunning,
-      apiVersion: state.lmstudioRunning ? "v1" : "none",
-      detail: state.lmstudioRunning ? "" : "Сервер LM Studio вимкнено.",
-      models: [],
+      ...demoLmStudio("Сервер LM Studio вимкнено."),
       cliAvailable: true,
       configuredUrl: "http://127.0.0.1:1234",
     },
-    models: {
-      embeddings: { id: "Qwen3-Embedding-0.6B", dim: 1024, dir: "(демо)", present: true },
-      rerank: { id: "Qwen3-Reranker-0.6B", dir: "(демо)", present: true },
-      docling: { dir: "(демо)", present: true },
+    models: demoModelFiles(),
+    documents: {
+      ready: state.documents.filter((d) => d.status === "READY").length,
+      failed: state.documents.filter((d) => d.status === "FAILED").length,
+      processing: state.documents.filter((d) => d.status !== "READY" && d.status !== "FAILED")
+        .length,
     },
     stub: true,
     dataDir: "(демонстраційний режим — дані не зберігаються)",
@@ -309,20 +347,90 @@ route("POST", /^\/setup\/lmstudio\/start$/, () => {
     returncode: 0,
     stdout: "Демонстраційний режим: сервер «запущено».",
     stderr: "",
-    lmstudio: { ok: true, chatReady: true, apiVersion: "v1", detail: "", models: [] },
+    lmstudio: demoLmStudio(""),
   };
 });
 
+// Та сама послідовність станів, що й на бекенді: байти → completed →
+// loading → loaded. Посилання замість ключа — як шле LM Studio справжній API.
 route("POST", /^\/setup\/models\/download$/, ({ body }) => {
-  const model = String(body.model ?? "demo-model");
-  const downloadId = newId("dl");
+  const key = String(body.model ?? "demo-model");
+  const model = `https://huggingface.co/demo/${key}-GGUF`;
+  const downloadId = newId("job");
+  const totalBytes = 7_800_000_000;
   let percent = 0;
   const timer = window.setInterval(() => {
     percent = Math.min(100, percent + 7);
-    emit("model.download", { downloadId, model, percent, state: percent >= 100 ? "completed" : "downloading" });
-    if (percent >= 100) window.clearInterval(timer);
+    const downloadedBytes = Math.round((totalBytes * percent) / 100);
+    if (percent < 100) {
+      emit("model.download", { downloadId, model, percent, downloadedBytes, totalBytes, state: "downloading" });
+      return;
+    }
+    window.clearInterval(timer);
+    emit("model.download", { downloadId, model, percent, downloadedBytes, totalBytes, state: "completed" });
+    emit("model.download", { downloadId, model, percent, state: "loading", loadedKey: key });
+    window.setTimeout(() => {
+      state.llmLoaded = key;
+      emit("model.download", { downloadId, model, percent, state: "loaded", loadedKey: key });
+    }, 600);
   }, 400);
-  return { downloadId, model };
+  return { downloadId, model, state: "downloading" };
+});
+
+route("POST", /^\/setup\/lmstudio\/load$/, ({ body }) => {
+  state.llmLoaded = String(body.model ?? "demo-model");
+  return { ok: true, model: state.llmLoaded, lmstudio: demoLmStudio("") };
+});
+
+route("GET", /^\/setup\/model-files$/, () => demoModelFiles());
+
+let modelFilesTimer: number | undefined;
+
+route("POST", /^\/setup\/model-files\/download$/, () => {
+  const current = state.modelFilesDownload;
+  if (current.state === "running") return { ...current };
+  const resumeFrom = current.state === "cancelled" ? current.doneBytes : 0;
+  state.modelFilesDownload = {
+    state: "running",
+    phase: "download",
+    doneBytes: resumeFrom,
+    totalBytes: DEMO_MODEL_FILES_BYTES,
+    file: "embeddings/qwen3-embedding-0.6b/model_int8.onnx",
+    message: "",
+    startedAt: Date.now() / 1000,
+    finishedAt: null,
+  };
+  modelFilesTimer = window.setInterval(() => {
+    const download = state.modelFilesDownload;
+    const doneBytes = Math.min(DEMO_MODEL_FILES_BYTES, download.doneBytes + 180_000_000);
+    if (doneBytes < DEMO_MODEL_FILES_BYTES) {
+      state.modelFilesDownload = { ...download, doneBytes };
+      return;
+    }
+    window.clearInterval(modelFilesTimer);
+    state.modelFilesPresent = true;
+    state.modelFilesDownload = {
+      ...download,
+      state: "done",
+      phase: "done",
+      doneBytes,
+      file: null,
+      finishedAt: Date.now() / 1000,
+    };
+  }, 300);
+  return { ...state.modelFilesDownload };
+});
+
+route("DELETE", /^\/setup\/model-files\/download$/, () => {
+  if (state.modelFilesDownload.state !== "running") return { ...state.modelFilesDownload };
+  window.clearInterval(modelFilesTimer);
+  state.modelFilesDownload = {
+    ...state.modelFilesDownload,
+    state: "cancelled",
+    message: "Уже завантажене збережено — наступна спроба продовжить з того самого місця.",
+    finishedAt: Date.now() / 1000,
+  };
+  return { ...state.modelFilesDownload };
 });
 
 route("GET", /^\/events\/history$/, () => []);

@@ -7,11 +7,19 @@
 базі — це хвилини); цілісність живе в діагностичному пакеті, який запускають
 свідомо.
 
-МАЙСТЕР ПЕРШОГО ЗАПУСКУ — ЦЕ ТРИ ФАКТИ І ОДНА КНОПКА.
-Факти: чи є LM Studio, скільки VRAM, які моделі вже лежать на диску. Кнопка:
-`POST /api/setup/models/download`, яка проксіює завантаження в LM Studio й
-віддає прогрес у той самий SSE-канал. Це найбільший UX-виграш v1 API —
-викладач ніколи не відкриває вкладку Discover і не вибирає квантизацію.
+МАЙСТЕР ПЕРШОГО ЗАПУСКУ — ЦЕ ФАКТИ І ДВІ КНОПКИ.
+Факти: чи є LM Studio, скільки VRAM, які файли вже лежать на диску, чи оброблено
+хоч один документ. Кнопки — для першого запуску з інтернетом:
+
+* `POST /api/setup/model-files/download` — файли пошуку й розбору документів
+  (~2.8 ГБ). Качає ОКРЕМИЙ процес без мережевого гарда; сам API в мережу не
+  ходить ніколи (`app/api/model_files.py`).
+* `POST /api/setup/models/download` — мовна модель: завантаження проксіюється в
+  LM Studio, прогрес іде в SSE-канал, а після завершення модель піднімається в
+  пам'ять. Викладач ніколи не відкриває вкладку Discover і не вибирає
+  квантизацію.
+
+Після цього інтернет можна вимкнути: усе потрібне вже на цьому комп'ютері.
 
 ДІАГНОСТИЧНИЙ ПАКЕТ НІКОЛИ НЕ МІСТИТЬ ВМІСТУ ДОКУМЕНТІВ.
 Назви — лише за явним увімкненням, вимкненим за замовчуванням. Це військова
@@ -28,6 +36,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import uuid
 import zipfile
 from datetime import UTC, datetime
 from pathlib import Path
@@ -38,8 +47,8 @@ from fastapi.responses import Response, StreamingResponse
 
 from app.api.events import MODEL_DOWNLOAD, parse_last_event_id
 from app.api.routes_assistants import services_of
-from app.api.schemas import DownloadIn
-from app.api.state import Services
+from app.api.schemas import DownloadIn, LoadModelIn
+from app.api.state import Problem, Services
 from app.db.repositories import TelemetryRepo
 
 __all__ = ["APP_VERSION", "router"]
@@ -64,6 +73,7 @@ async def health(request: Request) -> dict[str, Any]:
     llm = await services.llm_health()
     supervisor = services.supervisor.status() if services.supervisor else {"mode": "off"}
     jobs = services.queue.active()
+    models = None if services.settings.stub else await asyncio.to_thread(_model_files, services)
     return {
         "ok": db_ok,
         "version": APP_VERSION,
@@ -77,7 +87,7 @@ async def health(request: Request) -> dict[str, Any]:
         "worker": supervisor,
         "jobs": {"active": len(jobs),
                  "queued": sum(1 for j in jobs if j["state"] == "QUEUED")},
-        "problems": [p.as_dict() for p in services.problems],
+        "problems": _problems(services, models),
         "eventSubscribers": services.events.subscriber_count,
     }
 
@@ -91,6 +101,23 @@ def _database_state(services: Services) -> tuple[bool, str, int]:
         return False, str(exc), 0
 
 
+def _lms_binary() -> str | None:
+    """CLI `lms`: з PATH або з теки, куди його кладе сам LM Studio.
+
+    PATH застосунку на macOS не містить `~/.lmstudio/bin`: програма, запущена з
+    Finder чи Dock, отримує від launchd лише `/usr/bin:/bin:/usr/sbin:/sbin`, а
+    LM Studio дописує свою теку в `~/.zshrc`, якого вона не читає. Без цього
+    запасного шляху майстер на Mac казав би «LM Studio не встановлено» там, де
+    сервер лише вимкнено, а «Запустити сервер» не працювала б зовсім. Туди ж
+    LM Studio кладе `lms.exe` і на Windows — це рятує, коли PATH не оновився.
+    """
+    found = shutil.which("lms")
+    if found:
+        return found
+    candidate = Path.home() / ".lmstudio" / "bin" / ("lms.exe" if sys.platform == "win32" else "lms")
+    return str(candidate) if candidate.is_file() else None
+
+
 # ------------------------------------------------------ майстер запуску
 @router.get("/setup/status")
 async def setup_status(request: Request) -> dict[str, Any]:
@@ -98,27 +125,66 @@ async def setup_status(request: Request) -> dict[str, Any]:
     services = services_of(request)
     hardware, plan = await asyncio.to_thread(_hardware_and_plan)
     llm = await services.llm_health()
-    models = _model_files(services)
+    models = await asyncio.to_thread(_model_files, services)
     return {
         "hardware": hardware,
         "recommendation": plan,
         "lmstudio": {
             **llm,
-            "cliAvailable": shutil.which("lms") is not None,
+            "cliAvailable": _lms_binary() is not None,
             "configuredUrl": services.settings.lmstudio_url,
         },
         "models": models,
+        "documents": await asyncio.to_thread(_document_counts, services),
         "stub": services.settings.stub,
         "dataDir": str(services.paths.data_dir),
         # `chatReady`, а не `ok`: сервер може відповідати, маючи порожню пам'ять,
         # і тоді кожен запит генерації падає з «No models loaded», тоді як
         # майстер першого запуску показує зелений стан і «готово».
+        # Розбір документів теж обов'язковий: без нього не додати жодного
+        # матеріалу, а дізнатися про це вже без інтернету — найгірший момент.
         "ready": bool(
             services.settings.stub
-            or (llm.get("chatReady") and models["embeddings"]["present"])
+            or (llm.get("chatReady") and models["embeddings"]["present"]
+                and models["docling"]["present"])
         ),
-        "problems": [p.as_dict() for p in services.problems],
+        "problems": _problems(services, None if services.settings.stub else models),
     }
+
+
+_GROUP_LABELS = {
+    "embeddings": "пошуку за змістом",
+    "docling": "розбору документів",
+    "rerank": "ранжування знайденого",
+}
+
+
+def _problems(services: Services, models: dict[str, Any] | None) -> list[dict[str, str]]:
+    """Проблеми процесу плюс «бракує файлів моделей», перевірене на диску.
+
+    Без цього відсутній розбір документів не видно аж до першого PDF, що впав, —
+    а тоді інтернет уже вимкнено. Реранкер сам по собі проблемою не вважаємо:
+    типово кандидатів оцінює мовна модель, а він лише запасний шлях.
+    """
+    problems = [p.as_dict() for p in services.problems]
+    if models is None:
+        return problems
+    missing = [key for key in _GROUP_LABELS if not models[key]["present"]]
+    if not {"embeddings", "docling"} & set(missing):
+        return problems
+    # Та сама причина, сказана двічі, — шум: «ембедер недоступний» тут лише
+    # наслідок відсутніх файлів.
+    covered = {"EMBEDDER_MISSING"} if "embeddings" in missing else set()
+    if "rerank" in missing:
+        covered.add("RERANKER_MISSING")
+    problems = [p for p in problems if p["code"] not in covered]
+    problems.append(Problem(
+        "MODEL_FILES_MISSING",
+        "Бракує файлів моделей для " + ", ".join(_GROUP_LABELS[k] for k in missing) + ".",
+        "Налаштування → «Майстер налаштування» → «Завантажити з інтернету» (мережа "
+        "потрібна лише цього разу) або скопіюйте теку models з носія.",
+    ).as_dict())
+    return problems
 
 
 def _hardware_and_plan() -> tuple[dict[str, Any], dict[str, Any]]:
@@ -162,10 +228,12 @@ def _hardware_and_plan() -> tuple[dict[str, Any], dict[str, Any]]:
 def _model_files(services: Services) -> dict[str, Any]:
     """Чи лежать ваги на диску. Перевіряємо файл, а не завантажуємо модель:
     майстер мусить відповідати миттєво."""
+    from app.api.model_files import component_status
     from app.embeddings import registry as embed_registry
     from app.embeddings.provider import default_model_dir as embed_dir
     from app.rerank import reranker as rerank_module
 
+    groups = component_status(services.paths.models_dir)
     embed_model = embed_registry.get(services.settings.embedding_model)
     embed_path = embed_dir(embed_model, services.paths.models_dir)
     rerank_model = rerank_module.get(services.settings.rerank_model)
@@ -187,11 +255,63 @@ def _model_files(services: Services) -> dict[str, Any]:
             "dir": str(rerank_path),
             "present": _model_files_present(rerank_path, rerank_model.onnx_file),
         },
+        # Розбір документів — це п'ять моделей і OCR. Наявність ТЕКИ нічого не
+        # гарантувала: без ваг RapidOCR Docling падає на створенні конвеєра, і
+        # не розбирається жоден PDF. Тому — пофайлово, за тим самим каталогом,
+        # з якого їх завантажує кнопка.
         "docling": {
             "dir": str(services.paths.models_dir / "docling"),
-            "present": (services.paths.models_dir / "docling").is_dir(),
+            "present": groups["docling"]["present"],
         },
+        # Куди копіювати теку models з носія, якщо інтернету немає.
+        "dir": str(services.paths.models_dir),
+        "missingBytes": sum(g["missingBytes"] for g in groups.values()),
+        "download": services.model_files_download().status(),
     }
+
+
+def _document_counts(services: Services) -> dict[str, int]:
+    """Скільки документів оброблено — для пункту «пробний документ» у майстрі."""
+    counts = {"ready": 0, "failed": 0, "processing": 0}
+    try:
+        with services.db.connection() as con:
+            rows = con.execute("SELECT status, count(*) FROM documents GROUP BY status").fetchall()
+    except Exception:
+        log.debug("Не вдалося порахувати документи", exc_info=True)
+        return counts
+    for status, count in rows:
+        key = {"READY": "ready", "FAILED": "failed", "CANCELLED": None}.get(status, "processing")
+        if key is not None:
+            counts[key] += int(count)
+    return counts
+
+
+# ------------------------------------------------ файли моделей з інтернету
+@router.get("/setup/model-files")
+async def model_files_status(request: Request) -> dict[str, Any]:
+    """Легкий статус для опитування щосекунди під час завантаження."""
+    services = services_of(request)
+    return await asyncio.to_thread(_model_files, services)
+
+
+@router.post("/setup/model-files/download")
+async def start_model_files_download(request: Request) -> dict[str, Any]:
+    """Завантажити з інтернету файли пошуку й розбору документів.
+
+    Дія викладача, а не фонова поведінка: застосунок сам у мережу не йде.
+    Повторний виклик під час роботи повертає поточний стан.
+    """
+    services = services_of(request)
+    status = services.model_files_download().start()
+    if status["state"] == "failed":
+        raise HTTPException(status_code=500, detail=status["message"])
+    return status
+
+
+@router.delete("/setup/model-files/download")
+async def cancel_model_files_download(request: Request) -> dict[str, Any]:
+    services = services_of(request)
+    return services.model_files_download().cancel()
 
 
 @router.post("/setup/lmstudio/start")
@@ -203,13 +323,13 @@ async def start_lmstudio(request: Request) -> dict[str, Any]:
     Робимо рівно те, що зробив би він сам у терміналі.
     """
     services = services_of(request)
-    binary = shutil.which("lms")
+    binary = _lms_binary()
     if binary is None:
         raise HTTPException(
             status_code=503,
             detail=(
-                "CLI `lms` не знайдено в PATH. Запустіть LM Studio вручну й "
-                "увімкніть локальний сервер: Developer → Start Server."
+                "CLI `lms` не знайдено (ні в PATH, ні в ~/.lmstudio/bin). Запустіть "
+                "LM Studio вручну й увімкніть локальний сервер: Developer → Start Server."
             ),
         )
     try:
@@ -232,7 +352,12 @@ async def start_lmstudio(request: Request) -> dict[str, Any]:
 
 @router.post("/setup/models/download")
 async def download_model(request: Request, payload: DownloadIn) -> dict[str, Any]:
-    """Проксі до `POST /api/v1/models/download` + прогрес у SSE-канал."""
+    """Проксі до `POST /api/v1/models/download` + прогрес у SSE-канал.
+
+    Після завантаження модель одразу піднімається в пам'ять: інакше майстер
+    показав би «Сервер працює, модель не завантажено» саме тоді, коли викладач
+    щойно чекав п'ять хвилин на завантаження.
+    """
     services = services_of(request)
     backend = await services.backend()
     downloader = getattr(backend, "download_model", None)
@@ -241,73 +366,144 @@ async def download_model(request: Request, payload: DownloadIn) -> dict[str, Any
             status_code=503,
             detail="LM Studio недоступний — завантажити модель нічим.",
         )
-    # LM Studio приймає лише ПОВНИЙ шлях репозиторію ("mlx-community/gemma-4-12b-it-4bit"),
-    # а не наше внутрішнє гасло ("gemma-4-12b-mlx-4bit"): на короткий ключ він
-    # відповідає `Invalid model name format`. Тому перекладаємо ключ реєстру в
-    # репозиторій, а вже готовий шлях пропускаємо як є.
-    model_ref = _resolve_model_ref(payload.model)
+    model_ref, quantization, repo = _resolve_download(payload.model, payload.quantization)
+    before = await _chat_model_keys(backend)
     try:
-        download_id = await downloader(model_ref)
+        job = await downloader(model_ref, quantization=quantization)
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"LM Studio відхилив запит: {exc}") from exc
 
+    download_id = job.job_id or f"ready-{uuid.uuid4().hex[:8]}"
     # Посилання тримаємо НАВМИСНО: `asyncio` зберігає лише слабке посилання на
     # задачу, тож без власника збирач сміття може прибрати її посеред
     # завантаження моделі — і воно тихо обірветься без жодної помилки.
-    task = asyncio.create_task(_watch_download(services, backend, download_id, model_ref))
+    task = asyncio.create_task(
+        _watch_download(services, backend, job, download_id, model_ref, repo, before)
+    )
     _DOWNLOAD_TASKS.add(task)
     task.add_done_callback(_DOWNLOAD_TASKS.discard)
-    return {"downloadId": download_id, "model": model_ref}
+    return {"downloadId": download_id, "model": model_ref, "state": job.status}
 
 
-def _resolve_model_ref(model: str) -> str:
-    """Ключ реєстру → шлях репозиторію. Готовий шлях лишається без змін."""
-    if "/" in model:
-        return model
+def _resolve_download(model: str, quantization: str | None = None) -> tuple[str, str | None, str]:
+    """Ключ реєстру → (посилання для LM Studio, квантизація, репозиторій для пошуку ключа).
+
+    LM Studio приймає ідентифікатор свого каталогу АБО повне посилання на
+    HuggingFace; наше внутрішнє гасло («mamaylm-12b-q4km») він не знає. Готовий
+    ідентифікатор чи посилання пропускаються як є.
+    """
     from app.backends import model_registry
 
+    if "/" not in model:
+        try:
+            spec = model_registry.get(model)
+        except KeyError:
+            return model, quantization, model
+        url, quant = model_registry.download_source(spec)
+        return url, quantization or quant, url.removeprefix(model_registry.HF_MODEL_URL + "/")
+    repo = model.removeprefix(model_registry.HF_MODEL_URL + "/")
+    return model, quantization, repo
+
+
+async def _chat_model_keys(backend: Any) -> set[str]:
     try:
-        spec = model_registry.get(model)
-    except KeyError:
-        return model
-    if spec.engine == "mlx" and spec.mlx_repo:
-        return spec.mlx_repo
-    return spec.gguf_repo or model
+        models = await backend.list_models()
+    except Exception:
+        return set()
+    return {m.key for m in models if m.kind in ("llm", "vlm", "unknown") and m.key}
+
+
+async def _pick_downloaded_key(backend: Any, repo: str, before: set[str]) -> str | None:
+    """Під яким ключем LM Studio показує щойно завантажену модель.
+
+    Ключ LM Studio не збігається з репозиторієм («gemma-4-e4b-it-qat» проти
+    «lmstudio-community/gemma-4-E4B-it-QAT-GGUF»), тому: нова в списку модель →
+    нормалізований збіг із репозиторієм → єдина наявна. Інакше — вибір за
+    викладачем, не за нами.
+    """
+    from app.backends.base import BackendHealth
+
+    try:
+        models = await backend.list_models()
+    except Exception:
+        return None
+    chat = [m for m in models if m.kind in ("llm", "vlm", "unknown") and m.key]
+    new = [m for m in chat if m.key not in before]
+    if len(new) == 1:
+        return new[0].key
+    found = BackendHealth(ok=True, models=tuple(new or chat)).find(repo)
+    if found is not None:
+        return found.key
+    return chat[0].key if len(chat) == 1 else None
 
 
 async def _watch_download(
-    services: Services, backend: Any, download_id: str, model: str
+    services: Services,
+    backend: Any,
+    job: Any,
+    download_id: str,
+    model: str,
+    repo: str,
+    before: set[str],
 ) -> None:
-    """Опитувати статус і озвучувати його в канал подій.
+    """Опитувати статус, озвучувати його в канал подій і підняти модель.
 
     Прогрес завантаження 7-гігабайтної моделі без індикатора виглядає як
     зависання — а це перше, що бачить викладач при першому запуску.
     """
-    status_fn = getattr(backend, "download_status", None)
-    if status_fn is None:
-        return
+
+    def emit(**data: Any) -> None:
+        services.emit(MODEL_DOWNLOAD, {"downloadId": download_id, "model": model, **data})
+
     try:
-        while True:
-            state = await status_fn(download_id)
-            services.emit(MODEL_DOWNLOAD, {
-                "downloadId": download_id,
-                "model": model,
-                "percent": state.get("percent") or state.get("progress"),
-                "state": state.get("status") or state.get("state"),
-                "raw": state,
-            })
-            if str(state.get("status") or state.get("state") or "").lower() in {
-                "completed", "done", "failed", "cancelled", "error"
-            }:
+        emit(**job.as_event())
+        while not job.finished:
+            if job.failed:
+                emit(**job.as_event(), message="LM Studio не зміг завантажити модель. "
+                     "Перевірте з'єднання з інтернетом і місце на диску.")
                 return
             await asyncio.sleep(1.0)
+            job = await backend.download_status(job.job_id)
+            emit(**job.as_event())
+
+        services.invalidate_llm_health()
+        key = await _pick_downloaded_key(backend, repo, before)
+        if key is None:
+            emit(state="downloaded", percent=100.0,
+                 message="Модель на диску. Оберіть її в списку нижче, щоб підняти в пам'ять.")
+            return
+        emit(state="loading", percent=100.0, loadedKey=key)
+        loaded = await backend.ensure_loaded(key)
+        services.invalidate_llm_health()
+        if loaded:
+            emit(state="loaded", percent=100.0, loadedKey=loaded)
+        else:
+            emit(state="load_failed", percent=100.0, loadedKey=key,
+                 message="Модель завантажено, але LM Studio не зміг підняти її в пам'ять. "
+                         "Закрийте інші програми, що займають відеокарту, і натисніть «Підняти».")
     except asyncio.CancelledError:  # pragma: no cover
         raise
     except Exception as exc:
-        services.emit(MODEL_DOWNLOAD, {
-            "downloadId": download_id, "model": model,
-            "state": "error", "message": str(exc),
-        })
+        emit(state="error", message=str(exc))
+
+
+@router.post("/setup/lmstudio/load")
+async def load_lmstudio_model(request: Request, payload: LoadModelIn) -> dict[str, Any]:
+    """Підняти в пам'ять уже завантажену модель — вибір викладача з майстра."""
+    services = services_of(request)
+    backend = await services.backend()
+    ensure = getattr(backend, "ensure_loaded", None)
+    if backend is None or ensure is None:
+        raise HTTPException(status_code=503, detail="LM Studio недоступний.")
+    loaded = await ensure(payload.model)
+    services.invalidate_llm_health()
+    if not loaded:
+        raise HTTPException(
+            status_code=502,
+            detail="LM Studio не зміг підняти модель. Закрийте інші програми, що займають "
+                   "відеокарту, або оберіть меншу модель.",
+        )
+    return {"ok": True, "model": loaded, "lmstudio": await services.llm_health()}
 
 
 # ------------------------------------------------------------------ SSE

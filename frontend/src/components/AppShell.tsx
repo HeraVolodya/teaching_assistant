@@ -32,6 +32,11 @@ export function AppShell({ demo }: { demo: boolean }) {
   // раніше світився зеленим. Готовність до відповіді — це chatReady.
   const lmstudioDown =
     health && !demo && (!health.lmstudio.ok || health.lmstudio.chatReady === false);
+  // Без файлів моделей не працюють пошук і розбір документів. Бейдж веде
+  // просто на крок майстра з кнопкою «Завантажити з інтернету».
+  const filesProblem = demo
+    ? undefined
+    : health?.problems.find((p) => p.code === "MODEL_FILES_MISSING" || p.code === "EMBEDDER_MISSING");
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -61,9 +66,19 @@ export function AppShell({ demo }: { demo: boolean }) {
             </Hint>
           ) : null}
 
+          {filesProblem ? (
+            <Hint content={`${filesProblem.message} ${filesProblem.hint}`}>
+              <Link to="/setup?step=3">
+                <Badge tone="danger" className="cursor-pointer">
+                  {t("setup.modelsTitle")}
+                </Badge>
+              </Link>
+            </Hint>
+          ) : null}
+
           {lmstudioDown ? (
             <Hint content={health?.lmstudio.detail || "Пошук по матеріалах працює, але сформулювати відповідь нічим."}>
-              <Link to="/setup">
+              <Link to="/setup?step=4">
                 <Badge tone="danger" className="cursor-pointer">
                   LM Studio
                 </Badge>

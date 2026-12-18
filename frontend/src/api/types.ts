@@ -408,12 +408,30 @@ export interface DocReadyEvent {
   warnings: string[];
 }
 
+/**
+ * Завантаження мовної моделі через LM Studio, а потім підйом її в пам'ять.
+ *
+ * `state` — спершу стани LM Studio (`downloading`, `paused`, `completed`,
+ * `already_downloaded`, `failed`), далі наші: `loading` → `loaded` або
+ * `load_failed`; `downloaded` — модель на диску, але який ключ підняти, обирає
+ * викладач; `error` — збій зв'язку з LM Studio.
+ */
 export interface ModelDownloadEvent {
   downloadId: string;
   model: string;
   percent?: number | null;
   state?: string | null;
   message?: string;
+  downloadedBytes?: number | null;
+  totalBytes?: number | null;
+  /** Ключ LM Studio, під яким модель піднято (або намагалися підняти). */
+  loadedKey?: string;
+}
+
+export interface ModelDownloadStart {
+  downloadId: string;
+  model: string;
+  state: string;
 }
 
 export interface WorkerStatusEvent {
@@ -576,10 +594,38 @@ export interface ModelRecommendation {
   error?: string;
 }
 
+export type ModelFilesDownloadState = "idle" | "running" | "done" | "failed" | "cancelled";
+
+/** Фоновий процес «Завантажити з інтернету» (`app/api/model_files.py`). */
+export interface ModelFilesDownload {
+  state: ModelFilesDownloadState;
+  phase: "plan" | "download" | "verify" | "done" | null;
+  doneBytes: number;
+  totalBytes: number | null;
+  /** Файл, що зараз завантажується, — шлях відносно теки моделей. */
+  file: string | null;
+  /** Причина невдачі або пояснення після зупинки. */
+  message: string;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
 export interface ModelFilesStatus {
   embeddings: { id: string; dim: number; dir: string; present: boolean };
   rerank: { id: string; dir: string; present: boolean };
   docling: { dir: string; present: boolean };
+  /** Тека моделей — сюди копіюють `models` з носія, якщо інтернету немає. */
+  dir: string;
+  /** Скільки ще завантажити (оцінка). 0 — усе на місці. */
+  missingBytes: number;
+  download: ModelFilesDownload;
+}
+
+/** Документи за станом — для пункту «пробний документ оброблено». */
+export interface DocumentCounts {
+  ready: number;
+  failed: number;
+  processing: number;
 }
 
 export interface SetupStatus {
@@ -587,10 +633,17 @@ export interface SetupStatus {
   recommendation: ModelRecommendation;
   lmstudio: LmStudioHealth & { cliAvailable: boolean; configuredUrl: string };
   models: ModelFilesStatus;
+  documents: DocumentCounts;
   stub: boolean;
   dataDir: string;
   ready: boolean;
   problems: Problem[];
+}
+
+export interface LoadModelResult {
+  ok: boolean;
+  model: string;
+  lmstudio: LmStudioHealth;
 }
 
 export interface LmStudioStartResult {

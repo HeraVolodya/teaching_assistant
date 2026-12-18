@@ -7,9 +7,11 @@ import pytest
 from app.backends.base import LoadConfig
 from app.backends.hardware_probe import GIB, GpuInfo, Hardware
 from app.backends.model_registry import (
+    HF_MODEL_URL,
     LADDER,
     REGISTRY,
     ModelSpec,
+    download_source,
     plan_generation,
     recommend_model,
 )
@@ -139,3 +141,25 @@ def test_gemma12_layer_split_is_8_global_40_local() -> None:
     spec = REGISTRY["mamaylm-12b-q4km"]
     assert spec.n_global_layers == 8
     assert spec.n_local_layers == 40
+
+
+@pytest.mark.parametrize("key", sorted(REGISTRY))
+def test_every_model_downloads_from_a_link_lmstudio_accepts(key) -> None:
+    """LM Studio приймає ПОВНЕ посилання на HuggingFace, а квантизацію — лише
+    разом із ним. Наше гасло («mamaylm-12b-q4km») він не знає взагалі."""
+    spec = REGISTRY[key]
+    url, quant = download_source(spec)
+    repo = spec.mlx_repo if spec.engine == "mlx" else spec.gguf_repo
+    assert url == f"{HF_MODEL_URL}/{repo}"
+    if spec.engine == "mlx":
+        assert quant is None, "MLX-репозиторій — це одна квантизація, обирати нічого"
+    else:
+        assert quant == spec.quant.upper()
+
+
+def test_cpu_rung_points_at_a_repository_that_exists() -> None:
+    """Перевірено вживу: у google/ немає GGUF-збірки E4B QAT, а в
+    lmstudio-community — є, з єдиною квантизацією Q4_0."""
+    url, quant = download_source(REGISTRY["gemma-4-e4b-it-qat"])
+    assert url == "https://huggingface.co/lmstudio-community/gemma-4-E4B-it-QAT-GGUF"
+    assert quant == "Q4_0"

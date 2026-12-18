@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import io
 import json
+import subprocess
+import sys
 import zipfile
 
 import pytest
@@ -48,12 +50,46 @@ async def test_setup_status_answers_without_models(tmp_path) -> None:
     assert body["ready"] is True          # у stub-режимі працює все
 
 
-async def test_lmstudio_start_without_cli_is_a_clear_503(tmp_path, monkeypatch) -> None:
+def _no_lms_on_path(monkeypatch, home) -> None:
+    """`lms` немає в PATH, а домашній каталог — порожній тимчасовий: інакше
+    тест знайшов би справжній LM Studio розробника в ~/.lmstudio/bin."""
     monkeypatch.setattr("app.api.routes_system.shutil.which", lambda _n: None)
+    monkeypatch.setenv("HOME", str(home))          # Path.home() на macOS/Linux
+    monkeypatch.setenv("USERPROFILE", str(home))   # Path.home() на Windows
+
+
+async def test_lmstudio_start_without_cli_is_a_clear_503(tmp_path, monkeypatch) -> None:
+    _no_lms_on_path(monkeypatch, tmp_path / "home")
     async with api_client(make_settings(tmp_path)) as (client, _app):
+        status = (await client.get("/api/setup/status")).json()
         response = await client.post("/api/setup/lmstudio/start")
+    assert status["lmstudio"]["cliAvailable"] is False
     assert response.status_code == 503
     assert "Developer" in response.json()["detail"]
+
+
+async def test_lmstudio_cli_is_found_where_lm_studio_puts_it(tmp_path, monkeypatch) -> None:
+    """Застосунок, запущений з Finder чи Dock, не бачить PATH із ~/.zshrc, а
+    `lms` лежить у ~/.lmstudio/bin. Без запасного шляху майстер на Mac казав
+    «LM Studio не встановлено», щойно сервер вимкнено, і не міг його запустити."""
+    home = tmp_path / "home"
+    lms = home / ".lmstudio" / "bin" / ("lms.exe" if sys.platform == "win32" else "lms")
+    lms.parent.mkdir(parents=True)
+    lms.write_bytes(b"")
+    _no_lms_on_path(monkeypatch, home)
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, **_kwargs):
+        calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, 0, "Success! Server is now running.", "")
+
+    monkeypatch.setattr("app.api.routes_system.subprocess.run", fake_run)
+    async with api_client(make_settings(tmp_path)) as (client, _app):
+        status = (await client.get("/api/setup/status")).json()
+        response = await client.post("/api/setup/lmstudio/start")
+    assert status["lmstudio"]["cliAvailable"] is True
+    assert response.status_code == 200
+    assert calls == [[str(lms), "server", "start"]]
 
 
 # --------------------------------------------------------------- асистенти

@@ -414,8 +414,9 @@ class BackendHealth:
             return ""
         chat = [m for m in self.models if m.kind in ("llm", "vlm", "unknown") and m.key]
         if not chat:
-            return ("У LM Studio немає жодної мовної моделі. Завантажте її на вкладці "
-                    "«Discover» — для української рекомендовано MamayLM-Gemma-3-12B-IT-v2.0, Q4_K_M.")
+            return ("У LM Studio немає жодної мовної моделі. Завантажте її кнопкою в майстрі "
+                    "налаштування (Налаштування → «Майстер налаштування») — застосунок сам "
+                    "обере модель під цей комп'ютер і підніме її в пам'ять.")
         names = ", ".join(f"«{m.key}»" for m in chat[:4])
         return (f"Мовна модель не піднята в пам'ять. Оберіть одну з наявних ({names}) "
                 f"у LM Studio → «Developer», або виконайте `lms load <модель>`.")

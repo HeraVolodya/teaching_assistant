@@ -47,6 +47,7 @@ import json
 import logging
 import os
 from collections.abc import AsyncIterator, Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -76,6 +77,7 @@ from app.backends.base import (
 
 __all__ = [
     "DEFAULT_PORTS",
+    "DownloadJob",
     "LmStudioClient",
     "candidate_base_urls",
     "lmstudio_config_path",
@@ -94,6 +96,84 @@ _GUARDRAIL_MARKERS = ("guardrail", "modelloadingguardrails", "not enough memory"
 # Маркери «моделі більше немає в пам'яті».
 _UNLOADED_MARKERS = ("model not loaded", "no model loaded", "model_not_found",
                      "is not loaded", "no models loaded")
+
+
+@dataclass(frozen=True, slots=True)
+class DownloadJob:
+    """Стан завантаження моделі в LM Studio — одна форма і для старту, і для опитування.
+
+    Поля — рівно ті, що документує v1: `job_id`, `status`
+    (`downloading` | `paused` | `completed` | `failed` | `already_downloaded`),
+    `total_size_bytes`, `downloaded_bytes`. Відсотка LM Studio НЕ віддає — його
+    рахуємо самі; раніше код шукав неіснуючі `progress`/`percent` і
+    `download_id`, тож індикатор не рухався, а модель, що вже лежала на диску,
+    давала помилку «не повернув ідентифікатор».
+    """
+
+    status: str
+    job_id: str | None = None
+    total_bytes: int | None = None
+    downloaded_bytes: int | None = None
+
+    @property
+    def finished(self) -> bool:
+        return self.status in ("completed", "already_downloaded")
+
+    @property
+    def failed(self) -> bool:
+        return self.status in ("failed", "error", "cancelled")
+
+    @property
+    def percent(self) -> float | None:
+        if self.finished:
+            return 100.0
+        if self.total_bytes and self.downloaded_bytes is not None:
+            return max(0.0, min(100.0, 100.0 * self.downloaded_bytes / self.total_bytes))
+        return None
+
+    def as_event(self) -> dict[str, Any]:
+        return {
+            "state": self.status,
+            "percent": self.percent,
+            "downloadedBytes": self.downloaded_bytes,
+            "totalBytes": self.total_bytes,
+        }
+
+
+def _download_job(data: Any) -> DownloadJob:
+    if not isinstance(data, dict):
+        return DownloadJob(status="")
+    status = str(data.get("status") or data.get("state") or "").strip().lower()
+    job_id = data.get("job_id") or data.get("download_id") or data.get("id")
+
+    def _int(name: str) -> int | None:
+        try:
+            value = data.get(name)
+            return int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    return DownloadJob(
+        status=status,
+        job_id=str(job_id) if job_id else None,
+        total_bytes=_int("total_size_bytes"),
+        downloaded_bytes=_int("downloaded_bytes"),
+    )
+
+
+def _error_message(resp: httpx.Response) -> str:
+    """`{"error": {"type": ..., "message": ...}}` → message; інакше — сире тіло."""
+    try:
+        payload = resp.json()
+    except ValueError:
+        payload = None
+    if isinstance(payload, dict):
+        error = payload.get("error")
+        if isinstance(error, dict) and error.get("message"):
+            return str(error["message"])[:400]
+        if isinstance(error, str) and error:
+            return error[:400]
+    return (resp.text or f"HTTP {resp.status_code}")[:400]
 
 
 def lmstudio_config_path() -> Path:
@@ -420,65 +500,78 @@ class LmStudioClient:
         return resp.status_code < 400
 
     # ------------------------------------------------------- завантаження з мережі
-    async def download_model(self, model_key: str) -> str:
-        """POST /api/v1/models/download → id завантаження.
+    async def download_model(
+        self, model: str, *, quantization: str | None = None
+    ) -> DownloadJob:
+        """POST /api/v1/models/download → стан завдання.
 
-        УВАГА: у закритому контурі цей шлях недоступний і має падати голосно —
-        мережевий гард заблокує вихід LM Studio? Ні: у мережу йде LM Studio,
-        а не ми. Тому рішення про завантаження ухвалює ВИКЛАДАЧ явною дією в
-        майстрі першого запуску, а в offline-постачанні кнопка прихована.
+        `model` — ідентифікатор каталогу LM Studio або ПОВНЕ посилання на
+        HuggingFace; `quantization` LM Studio приймає лише разом із посиланням.
+        У мережу йде LM Studio, а не ми: наш процес лишається під гардом і
+        говорить тільки з 127.0.0.1. Рішення про завантаження ухвалює ВИКЛАДАЧ
+        явною дією в майстрі першого запуску.
         """
+        payload: dict[str, Any] = {"model": model}
+        if quantization:
+            payload["quantization"] = quantization
         try:
-            resp = await self._http().post("/api/v1/models/download",
-                                           json={"model": model_key})
+            resp = await self._http().post(
+                "/api/v1/models/download", json=payload,
+                # LM Studio спершу читає метадані репозиторію з HuggingFace —
+                # на повільному з'єднанні це десятки секунд.
+                timeout=httpx.Timeout(connect=self.connect_timeout_s, read=120.0,
+                                      write=30.0, pool=self.connect_timeout_s),
+            )
         except httpx.HTTPError as exc:
             raise LlmUnavailable(str(exc)) from exc
         if resp.status_code >= 400:
-            raise ModelLoadRefused(model_key, 0, resp.text[:400])
-        data = resp.json()
-        did = data.get("download_id") or data.get("id") if isinstance(data, dict) else None
-        if not did:
+            raise ModelLoadRefused(model, 0, _error_message(resp))
+        job = _download_job(resp.json())
+        if not job.job_id and not job.finished:
             raise LlmProtocolError(
                 "LM Studio не повернув ідентифікатор завантаження — імовірно, "
                 "версія без /api/v1. Завантажте модель вручну через вкладку Discover."
             )
-        return str(did)
+        return job
 
-    async def download_status(self, download_id: str) -> dict[str, Any]:
-        resp = await self._http().get(f"/api/v1/models/download/status/{download_id}")
+    async def download_status(self, job_id: str) -> DownloadJob:
+        try:
+            resp = await self._http().get(f"/api/v1/models/download/status/{job_id}")
+        except httpx.HTTPError as exc:
+            raise LlmUnavailable(str(exc)) from exc
         if resp.status_code >= 400:
-            raise LlmProtocolError(f"Стан завантаження недоступний: HTTP {resp.status_code}")
-        data = resp.json()
-        return data if isinstance(data, dict) else {}
+            raise LlmProtocolError(f"Стан завантаження недоступний: {_error_message(resp)}")
+        return _download_job(resp.json())
 
     async def download_and_wait(
         self,
-        model_key: str,
+        model: str,
         *,
-        on_progress: Callable[[float, str], None] | None = None,
+        quantization: str | None = None,
+        on_progress: Callable[[DownloadJob], None] | None = None,
         poll_interval_s: float = 1.0,
         timeout_s: float = 3600.0,
-    ) -> dict[str, Any]:
+    ) -> DownloadJob:
         """Завантажити модель із прогресом у власному UI.
 
         Це найбільший UX-виграш v1 API: викладач ніколи не відкриває вкладку
         Discover і не гадає, який файл із двадцяти йому потрібен.
         """
-        did = await self.download_model(model_key)
+        job = await self.download_model(model, quantization=quantization)
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_s
-        while loop.time() < deadline:
-            status = await self.download_status(did)
-            state = str(status.get("status") or status.get("state") or "")
-            progress = float(status.get("progress") or 0.0)
+        while not job.finished:
             if on_progress is not None:
-                on_progress(progress, state)
-            if state.lower() in ("completed", "done", "finished"):
-                return status
-            if state.lower() in ("failed", "error", "cancelled"):
-                raise ModelLoadRefused(model_key, 0, json.dumps(status, ensure_ascii=False)[:400])
+                on_progress(job)
+            if job.failed:
+                raise ModelLoadRefused(model, 0, f"LM Studio: завантаження {job.status}")
+            if loop.time() > deadline:
+                raise LlmTimeout(timeout_s, stage="завантаження моделі")
             await asyncio.sleep(poll_interval_s)
-        raise LlmTimeout(timeout_s, stage="завантаження моделі")
+            job = await self.download_status(job.job_id or "")
+        if on_progress is not None:
+            on_progress(job)
+        return job
 
     # ------------------------------------------------------------- генерація
     async def chat_stream(

@@ -59,7 +59,12 @@ def test_розкладка_пласка_окрім_docling() -> None:
             rel = model.local_relpath(f)
             # Жодного сліду кеш-розкладки HuggingFace.
             assert "models--" not in rel and "snapshots" not in rel and "blobs" not in rel
-            if model.dest.startswith("docling/"):
+            if model.dest == "docling/RapidOcr":
+                # OCR — окремий контракт Docling: `<artifacts_path>/RapidOcr/<ім'я
+                # файлу>`, пласко (`RapidOcrModel._model_repo_folder`). Імена
+                # звіряє з самим Docling test_model_layout_contract.py.
+                assert rel == f"{model.dest}/{f.path.rsplit('/', 1)[-1]}", rel
+            elif model.dest.startswith("docling/"):
                 # DOCLING_ARTIFACTS_PATH вимагає тек `<org>--<repo>` з
                 # ВНУТРІШНЬОЮ структурою репозиторію (TableFormer шукає
                 # model_artifacts/tableformer/accurate/...).
@@ -67,7 +72,7 @@ def test_розкладка_пласка_окрім_docling() -> None:
                 assert rel == f"{model.dest}/{f.path}"
             else:
                 # Решта — рівно ДВА рівні: `<роль>/<ключ>/<файл>`, де роль це
-                # `embeddings`, `rerank` або `rapidocr`.
+                # `embeddings` або `rerank`.
                 #
                 # Раніше тут стояло `rel.count("/") == 1`, тобто повна пласкість.
                 # Ця вимога СУПЕРЕЧИЛА рантайму: `provider.default_model_dir`
@@ -78,7 +83,18 @@ def test_розкладка_пласка_окрім_docling() -> None:
                 # Джерело істини — рантайм; див. test_model_layout_contract.py,
                 # який тепер порівнює обидві сторони напряму.
                 assert 1 <= rel.count("/") <= 2, rel
-                assert rel.split("/", 1)[0] in {"embeddings", "rerank", "rapidocr"}, rel
+                assert rel.split("/", 1)[0] in {"embeddings", "rerank"}, rel
+
+
+def test_дзеркала_лише_для_файлів_із_прибитою_сумою() -> None:
+    """Дзеркало може віддати ІНШІ байти під тим самим ім'ям. Без SHA-256 у
+    каталозі це непомітно аж до дивних результатів розбору — тож кожен файл
+    моделі з дзеркалами мусить мати очікувану суму."""
+    for model in fetch.CATALOG:
+        if model.mirrors:
+            for f in model.files:
+                assert f.sha256 and len(f.sha256) == 64, f"{model.id}: {f.path} без SHA-256"
+            assert len({m.url(model.files[0].path) for m in model.mirrors}) == len(model.mirrors)
 
 
 def test_імʼя_файлу_ембедера_збігається_з_реєстром() -> None:

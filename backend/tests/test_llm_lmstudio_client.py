@@ -15,6 +15,7 @@ import pytest
 
 from app.backends.base import (
     ChatParams,
+    LlmProtocolError,
     LlmTimeout,
     LoadConfig,
     ModelLoadRefused,
@@ -619,3 +620,82 @@ async def test_ensure_loaded_is_silent_when_lmstudio_is_down() -> None:
 
     async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
         assert await c.ensure_loaded() is None
+
+
+# ------------------------------------------- завантаження моделі (REST v1)
+GEMMA_URL = "https://huggingface.co/lmstudio-community/gemma-4-E4B-it-QAT-GGUF"
+
+
+async def test_download_sends_link_with_quantization_and_reads_job_id() -> None:
+    """Форма відповіді — з документації v1: `job_id`, а не `download_id`."""
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST" and request.url.path == "/api/v1/models/download"
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "job_id": "job_493c7c9ded", "status": "downloading",
+            "total_size_bytes": 2279145003, "started_at": "2025-10-03T15:33:23.496Z",
+        })
+
+    async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
+        job = await c.download_model(GEMMA_URL, quantization="Q4_0")
+    assert sent == [{"model": GEMMA_URL, "quantization": "Q4_0"}]
+    assert job.job_id == "job_493c7c9ded"
+    assert job.total_bytes == 2279145003
+    assert not job.finished and not job.failed
+
+
+async def test_model_already_on_disk_is_finished_without_a_job_id() -> None:
+    sent: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "already_downloaded"})
+
+    async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
+        job = await c.download_model("google/gemma-3-12b")
+    # Без посилання квантизацію не шлемо: LM Studio її тоді не приймає.
+    assert sent == [{"model": "google/gemma-3-12b"}]
+    assert job.finished and job.job_id is None and job.percent == 100.0
+
+
+async def test_download_refusal_carries_the_lmstudio_reason() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {
+            "type": "invalid_request", "message": "Quantization 'Q9_K' not found"}})
+
+    async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
+        with pytest.raises(ModelLoadRefused, match="Q9_K' not found"):
+            await c.download_model(GEMMA_URL, quantization="Q9_K")
+
+
+async def test_lmstudio_without_v1_download_says_what_to_do() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "downloading"})
+
+    async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
+        with pytest.raises(LlmProtocolError, match="Discover"):
+            await c.download_model(GEMMA_URL)
+
+
+async def test_download_progress_is_computed_from_bytes() -> None:
+    """Відсотка LM Studio не віддає — лише байти; індикатор рахує сам клієнт."""
+    statuses = iter([
+        {"job_id": "j", "status": "downloading", "total_size_bytes": 200, "downloaded_bytes": 50},
+        {"job_id": "j", "status": "completed", "total_size_bytes": 200, "downloaded_bytes": 200},
+    ])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            return httpx.Response(200, json={"job_id": "j", "status": "downloading",
+                                             "total_size_bytes": 200})
+        assert request.url.path == "/api/v1/models/download/status/j"
+        return httpx.Response(200, json=next(statuses))
+
+    seen: list[float | None] = []
+    async with LmStudioClient(BASE, transport=httpx.MockTransport(handler)) as c:
+        job = await c.download_and_wait(GEMMA_URL, poll_interval_s=0,
+                                        on_progress=lambda j: seen.append(j.percent))
+    assert job.finished
+    assert seen == [None, 25.0, 100.0]

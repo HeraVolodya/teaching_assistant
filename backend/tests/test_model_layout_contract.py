@@ -142,6 +142,47 @@ def test_docling_assets_match_what_docling_itself_asks_for(fetch) -> None:
         )
 
 
+def test_ocr_files_are_exactly_what_docling_rapidocr_looks_for(fetch) -> None:
+    """OCR лежить там і під тими іменами, де його шукає САМ Docling.
+
+    Регресія: каталог клав PP-OCRv5 у `models/rapidocr/` з іменами старого
+    реєстру (`ch_PP-OCRv5_mobile_det.onnx`), а Docling з `artifacts_path`
+    шукає `<artifacts_path>/RapidOcr/ch_PP-OCRv5_det_mobile.onnx` і без нього
+    падає на СТВОРЕННІ конвеєра — тобто не розбирався жоден PDF. Машина
+    розробника працювала лише тому, що файли там лежали з іншого джерела.
+    """
+    pytest.importorskip("docling.models", reason="docling є лише у групі worker")
+    from docling.models.stages.ocr.rapid_ocr_model import (
+        RapidOcrModel,
+        _backend_to_engine_type,
+        _rapidocr_artifacts,
+        _resolve_rapidocr,
+    )
+
+    from app.ingestion.docling_pipeline import ParseOptions, ocr_options_spec
+
+    spec = ocr_options_spec(ParseOptions())
+    if spec["engine"] != "rapidocr":
+        pytest.skip("на macOS OCR робить Apple Vision — файлів не потрібно")
+    resolved = _resolve_rapidocr(spec["lang"][0], spec["backend"])
+    target = Path("docling") / RapidOcrModel._model_repo_folder
+    artifacts = _rapidocr_artifacts(
+        target,
+        _backend_to_engine_type(spec["backend"]),
+        resolved.ppocr_version,
+        resolved.rapidocr_lang_token,
+    )
+    expected = {
+        Path(path).as_posix() for artifact in artifacts.values() for path in artifact.files
+    }
+    asset = _asset(fetch, "rapidocr-ppocrv5")
+    actual = {asset.local_relpath(f) for f in asset.files}
+    assert actual == expected, (
+        f"Docling шукає {sorted(expected)}, каталог кладе {sorted(actual)} — "
+        "без цих файлів не розбереться жоден PDF"
+    )
+
+
 def test_docling_destination_is_the_parent_of_org_repo_folders(fetch) -> None:
     """`DOCLING_ARTIFACTS_PATH` — це БАТЬКІВСЬКИЙ каталог тек `<org>--<repo>`.
 

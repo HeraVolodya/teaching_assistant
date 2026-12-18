@@ -146,7 +146,9 @@ def test_missing_model_directory_gives_an_actionable_ukrainian_error(tmp_path: P
         OnnxEmbeddingProvider(get(), model_dir=tmp_path / "немає")
     message = str(info.value)
     assert "tokenizer.json" in message
-    assert "закритому контурі" in message
+    # Веде до дії: майстер із кнопкою завантаження або тека з носія.
+    assert "майстрі налаштування" in message
+    assert "носія" in message
     assert "ASISTENT_STUB=1" in message
 
 

@@ -143,6 +143,9 @@ export function queueRemaining(jobs: Record<string, LiveJob>): number | null {
 
 const RECONNECT_MS = 2000;
 
+/** Стани `model.download`, після яких стан LM Studio вже інший. */
+export const DOWNLOAD_SETTLED = new Set(["loaded", "load_failed", "downloaded", "failed", "error"]);
+
 /**
  * Підключення. Викликається РІВНО ОДИН РАЗ, у кореневому компоненті.
  *
@@ -183,13 +186,22 @@ export function useAppEventsBridge(enabled: boolean): void {
                 useLive.getState().applyReady(event.data);
                 void queryClient.invalidateQueries({ queryKey: ["documents"] });
                 void queryClient.invalidateQueries({ queryKey: ["assistants"] });
+                // Пункт «пробний документ оброблено» в перевірці готовності.
+                void queryClient.invalidateQueries({ queryKey: ["setup"] });
                 break;
               case "job.failed":
                 useLive.getState().applyFailure(event.data);
                 void queryClient.invalidateQueries({ queryKey: ["documents"] });
+                void queryClient.invalidateQueries({ queryKey: ["setup"] });
                 break;
               case "model.download":
                 useLive.getState().applyDownload(event.data);
+                // Модель піднято (або не вдалося) — стан LM Studio змінився:
+                // майстер і бейдж у шапці мусять це побачити без перезавантаження.
+                if (DOWNLOAD_SETTLED.has(event.data.state ?? "")) {
+                  void queryClient.invalidateQueries({ queryKey: ["setup"] });
+                  void queryClient.invalidateQueries({ queryKey: ["health"] });
+                }
                 break;
               case "worker.status":
                 break;

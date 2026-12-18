@@ -23,6 +23,10 @@ import type {
   HealthStatus,
   IngestMode,
   LmStudioStartResult,
+  LoadModelResult,
+  ModelDownloadStart,
+  ModelFilesDownload,
+  ModelFilesStatus,
   PageDto,
   PlaygroundResult,
   PromptPreview,
@@ -43,8 +47,18 @@ const api = {
 export const health = () => api.get<HealthStatus>("/health");
 export const setupStatus = () => api.get<SetupStatus>("/setup/status");
 export const startLmStudio = () => api.post<LmStudioStartResult>("/setup/lmstudio/start");
+/** Мовна модель: завантажує LM Studio, прогрес — подіями `model.download`. */
 export const downloadModel = (model: string) =>
-  api.post<{ downloadId: string; model: string }>("/setup/models/download", { model });
+  api.post<ModelDownloadStart>("/setup/models/download", { model });
+/** Підняти в пам'ять модель, що вже лежить на диску. */
+export const loadLmStudioModel = (model: string) =>
+  api.post<LoadModelResult>("/setup/lmstudio/load", { model });
+/** Файли пошуку й розбору документів: стан і завантаження з інтернету. */
+export const modelFilesStatus = () => api.get<ModelFilesStatus>("/setup/model-files");
+export const startModelFilesDownload = () =>
+  api.post<ModelFilesDownload>("/setup/model-files/download");
+export const cancelModelFilesDownload = () =>
+  api.del<ModelFilesDownload>("/setup/model-files/download");
 
 /** Діагностичний пакет — ZIP. Назви документів вимкнені за замовчуванням. */
 export const diagnosticsBundleUrl = (includeTitles: boolean, integrity = false) =>

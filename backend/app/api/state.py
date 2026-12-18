@@ -80,12 +80,21 @@ class Services:
     _models_lock: Any = field(default_factory=threading.RLock)
     _llm_warm_task: asyncio.Task[Any] | None = None
     _background: set[asyncio.Task[Any]] = field(default_factory=set)
+    _model_files: Any = None
+    _provider_failed_on: Any = None
 
     # ------------------------------------------------------------ ембедер
     @property
     def provider(self) -> Any | None:
         """Провайдер ембедингів або None, якщо ваг немає."""
         with self._models_lock:
+            if self._provider is False and self._embedder_files_changed():
+                # Ваги з'явилися або змінилися, поки процес працював
+                # (скопійовано з носія вручну): пробуємо ще раз, а не вимагаємо
+                # перезапуску. Ті самі зіпсовані файли повторно не пробуємо —
+                # інакше кожне питання платило б секунди за свідомо марну спробу.
+                self._provider = None
+                self._retriever = None
             if self._provider is None:
                 from app.embeddings.provider import create_provider
 
@@ -101,11 +110,63 @@ class Services:
                     self._note(
                         "EMBEDDER_MISSING",
                         f"Модель ембедингів недоступна: {exc}",
-                        "Розпакуйте моделі з носія в каталог models/embeddings або "
-                        "запустіть із ASISTENT_STUB=1 для роботи без моделей.",
+                        "Відкрийте майстер налаштування й натисніть «Завантажити з "
+                        "інтернету» (мережа потрібна лише цього разу) або скопіюйте "
+                        "теку models з носія. Без моделей — ASISTENT_STUB=1.",
                     )
                     self._provider = False
+                    self._provider_failed_on = self._embedder_files_signature()
             return self._provider or None
+
+    def _embedder_files_signature(self) -> tuple[tuple[int, int], ...] | None:
+        """Розмір і час зміни ваг і токенайзера; None — чогось бракує. Дешево:
+        два `stat`, без завантаження моделі."""
+        try:
+            from app.embeddings import registry
+            from app.embeddings.provider import default_model_dir
+
+            model = registry.get(self.settings.embedding_model)
+            directory = default_model_dir(model, self.paths.models_dir)
+            stats = [(directory / name).stat() for name in ("tokenizer.json", model.onnx_file)]
+        except Exception:
+            return None
+        return tuple((st.st_size, st.st_mtime_ns) for st in stats)
+
+    def _embedder_files_changed(self) -> bool:
+        signature = self._embedder_files_signature()
+        return signature is not None and signature != self._provider_failed_on
+
+    # ------------------------------------------------- файли моделей з мережі
+    def model_files_download(self) -> Any:
+        """Єдиний на процес завантажувач файлів моделей (див. `api/model_files`)."""
+        if self._model_files is None:
+            from app.api.model_files import ModelFilesDownload
+
+            self._model_files = ModelFilesDownload(
+                self.paths.models_dir, on_success=self.search_models_arrived
+            )
+        return self._model_files
+
+    def search_models_arrived(self) -> None:
+        """Файли моделей щойно лягли на диск — підхопити їх без перезапуску.
+
+        Скидаємо ЛИШЕ те, що не вдалося створити (`False`): живий ембедер із
+        прогрітою сесією чіпати немає причин. Воркер підхопить файли сам —
+        він створює моделі на кожне завдання й не кешує невдачу.
+        """
+        with self._models_lock:
+            if self._provider is False:
+                self._provider = None
+                self._retriever = None
+            if self._reranker is False:
+                self._reranker = None
+                self._retriever = None
+        self.problems = [
+            p for p in self.problems if p.code not in ("EMBEDDER_MISSING", "RERANKER_MISSING")
+        ]
+        if self.settings.warmup and not self.settings.stub:
+            # Розігрів — секунди; «готово» в майстрі не мусить на нього чекати.
+            threading.Thread(target=self.warm_models, name="models-warmup", daemon=True).start()
 
     # ----------------------------------------------------------- реранкер
     @property
@@ -265,6 +326,11 @@ class Services:
                 self._backend = False
         return self._backend or None
 
+    def invalidate_llm_health(self) -> None:
+        """Стан LM Studio щойно змінився нами (завантажено чи піднято модель) —
+        не віддавати дві секунди старий знімок."""
+        self._health_cache = None
+
     def reset_backend(self) -> None:
         """Після `lms server start` або ручного запуску — спробувати ще раз."""
         self._backend = None
@@ -326,6 +392,10 @@ class Services:
         return round(time.monotonic() - self.started_at, 1)
 
     def close(self) -> None:
+        if self._model_files is not None:
+            # Оболонка Tauri вб'є процес і сама (Job Object), але `uvicorn` у
+            # розробці — ні: завантажувач пережив би API й писав би далі.
+            self._model_files.cancel()
         for name in ("_retriever", "_reranker", "_provider", "_backend"):
             obj = getattr(self, name, None)
             closer = getattr(obj, "close", None) if obj else None
